@@ -28,8 +28,10 @@ dependencyResolutionManagement {
 rootProject.name = "Myspoti"
 include(":app")
 include(":api")
+include(":automix")
 include(":extensions")
 include(":extensions-cli")
+include(":extensions-pc")
 include(":api-spotify")
 include(":host-cdp")
 include(":host-android")

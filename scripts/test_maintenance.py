@@ -46,6 +46,15 @@ class MaintenanceTest(unittest.TestCase):
             before = maintenance.candidate_hash(state); path.write_text('after')
             self.assertNotEqual(before, maintenance.candidate_hash(state))
 
+    def test_files_created_after_prepare_join_the_candidate(self):
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area)
+            (root/'res/values-ko').mkdir(parents=True); (root/'res/values-ko/old.xml').write_text('old')
+            (root/'res/values-ko/new.xml').write_text('new')
+            (root/'app/build').mkdir(parents=True); (root/'app/build/out.apk').write_text('apk')
+            (root/'local.properties').write_text('sdk.dir=x')
+            self.assertEqual(['res/values-ko/new.xml'], maintenance.added_files(root, ['res/values-ko/old.xml']))
+
     def test_stable_behind_base_is_distinguished_from_new_beta(self):
         def get(path):
             if path.endswith('/releases/latest'): return {'tag_name': 'v1.0.0', 'html_url': 'stable'}
@@ -53,6 +62,15 @@ class MaintenanceTest(unittest.TestCase):
             return {'status': 'behind' if path.endswith('v1.0.0') else 'ahead', 'ahead_by': 0 if path.endswith('v1.0.0') else 2}
         result = maintenance.detect(get)
         self.assertEqual(['behind', 'ahead'], [r['comparison'] for r in result['releases']])
+
+    def test_upstream_with_a_new_history_is_reported_not_a_crash(self):
+        # Orpheon 1.0.0 started its history again: GitHub answers 404 "No common ancestor".
+        def get(path):
+            if path.endswith('/releases/latest'): return {'tag_name': 'v1.0.0', 'html_url': 'stable'}
+            if '/releases?' in path: return []
+            raise maintenance.urllib.error.HTTPError(path, 404, 'No common ancestor', {}, None)
+        [row] = maintenance.detect(get)['releases']
+        self.assertEqual(('unrelated', None, None), (row['comparison'], row['commits'], row['changed_files']))
 
     def test_conflict_markers_block_build(self):
         with tempfile.TemporaryDirectory() as area:
