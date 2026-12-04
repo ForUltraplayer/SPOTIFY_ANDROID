@@ -45,6 +45,14 @@ class BridgeMessagesTest {
         bridge
     }
 
+    @Test fun `the bridge listens from its construction on`() {
+        // A message posted right after (a call's answer, "ready") was lost when the collector had
+        // not subscribed yet, and that call waited out its whole timeout (a flaky test, a slow start).
+        val host = FakeHost { "" }
+        Bridge(host, scope)
+        assertEquals(1, host.messages.subscriptionCount.value)
+    }
+
     @Test fun `calls still answer after malformed messages`() = runBlocking {
         val bridge = bridgeAfterGarbage { id -> """{"type":"result","id":$id,"ok":true,"value":42}""" }
         assertEquals(JsonPrimitive(42), bridge.call("bridge.version", timeoutMs = 2_000))
@@ -84,6 +92,17 @@ class BridgeMessagesTest {
             assertThrows(BridgeException::class.java) { runBlocking { bridge.call("bridge.version", timeoutMs = 5_000) } }
             assertEquals(true, System.currentTimeMillis() - started < 1_000)
         }
+    }
+
+    @Test fun `the Premium flag reaches the page at each injection`() = runBlocking {
+        val host = TellingHost { "true" }
+        val bridge = Bridge(host, scope)
+        host.messages.subscriptionCount.first { it > 0 }
+        app.myspoti.spotify.AccountPlan.set(true)
+        try { bridge.inject() } finally { app.myspoti.spotify.AccountPlan.set(null) }
+        assertEquals(true, "window.__mspKeepAds = true;" in host.scripts.last())
+        bridge.inject()
+        assertEquals(true, "window.__mspKeepAds = false;" in host.scripts.last())
     }
 
     @Test fun `a call is made for the page of its generation`() = runBlocking {
