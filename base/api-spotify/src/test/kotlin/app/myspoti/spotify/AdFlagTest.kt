@@ -89,7 +89,12 @@ class AdFlagTest {
         waitFor("ad flag") { player.adPlaying.value }
         // The break ends and B plays, but that push is lost: only a read of the page says so.
         host.pageState = stateOf(track("B"))
-        waitFor("ad flag cleared", ms = 15_000) { !player.adPlaying.value }
+        // Both together: onState clears the flag before it publishes the new state, so a read of the
+        // state right after the flag turned false can still see A (the player's scope here is
+        // Dispatchers.Default; on Android it is the main thread, where nothing sees that gap).
+        waitFor("ad flag cleared, B shown", ms = 15_000) {
+            !player.adPlaying.value && player.state.value?.item?.uri == "spotify:track:B"
+        }
         assertEquals("spotify:track:B", player.state.value?.item?.uri)
     }
 }
