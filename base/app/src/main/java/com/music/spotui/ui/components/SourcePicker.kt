@@ -19,9 +19,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,7 +49,16 @@ import com.music.spotui.ui.theme.AppText
  * one the song plays from (null: being asked, a download), the one first for this session (null:
  * the order of Settings) and the one being asked for the song after a tap.
  */
-private class SourceChoices(val ids: List<String>, val names: Map<String, String>, val playing: String?, val lead: String?, val asking: String?)
+internal class SourceChoices(
+    val ids: List<String>,
+    val names: Map<String, String>,
+    val playing: String?,
+    val lead: String?,
+    val asking: String?,
+    val busyOp: SongPlayer.SourceOp? = null,
+) {
+    val busy: Boolean get() = busyOp != null
+}
 
 /**
  * The quality sheet's Source section: another audio source for this song and the next ones, until
@@ -78,14 +85,14 @@ fun SourcePicker(modifier: Modifier = Modifier) {
             else -> LocalPlayer.current()?.uri?.takeIf { it.scheme == ExtensionAudio.SCHEME }?.lastPathSegment?.let(ExtensionAudio::providerOf)
         }
     }
-    var asking by remember { mutableStateOf<String?>(null) }
+    val sourceBusy by SongPlayer.sourceBusy.collectAsState()
+    val asking = (sourceBusy as? SongPlayer.SourceOp.Picking)?.extensionId
+    val busy = sourceBusy != null
     val ctx = LocalContext.current
     val pick = { id: String ->
-        // One ask at a time: a second tap waits for the first source's answer.
-        if (asking == null) {
-            asking = id
+        // Mutual exclusion with both single-source picking and manual batch scanning.
+        if (!busy) {
             SongPlayer.switchSource(id) { r ->
-                asking = null
                 val name = names[id] ?: id
                 when (r) {
                     SongPlayer.SourceSwitch.MISSING -> ctx.getString(R.string.source_pick_missing, name)
@@ -96,9 +103,27 @@ fun SourcePicker(modifier: Modifier = Modifier) {
         }
     }
     val reset = { Extensions.setSessionSource(null) }
-    val c = SourceChoices(ids, names, playing, lead, asking)
-    if (com.music.spotui.ui.navigation.isImmersive()) ImmersiveSourcePicker(c, pick, reset, modifier)
+    val c = SourceChoices(ids, names, playing, lead, asking, sourceBusy)
+    SourcePickerContent(c, pick, reset, immersive = com.music.spotui.ui.navigation.isImmersive(), modifier = modifier)
+}
+
+@Composable
+internal fun SourcePickerContent(
+    c: SourceChoices,
+    pick: (String) -> Unit,
+    reset: () -> Unit,
+    immersive: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (immersive) ImmersiveSourcePicker(c, pick, reset, modifier)
     else ClassicSourcePicker(c, pick, reset, modifier)
+}
+
+@Composable
+internal fun sourcePickerSubtitle(sourceBusy: SongPlayer.SourceOp?): String = when (sourceBusy) {
+    null -> stringResource(R.string.source_pick_detail)
+    is SongPlayer.SourceOp.Scanning -> stringResource(R.string.source_pick_busy_scanning)
+    is SongPlayer.SourceOp.Switching, is SongPlayer.SourceOp.Picking -> stringResource(R.string.source_pick_busy_switching)
 }
 
 /** What a source's row says under its name: being asked, first for this session, playing now. */
@@ -115,15 +140,15 @@ private fun detailOf(c: SourceChoices, id: String): String? = when (id) {
 private fun ImmersiveSourcePicker(c: SourceChoices, pick: (String) -> Unit, reset: () -> Unit, modifier: Modifier) {
     Column(modifier.fillMaxWidth().padding(horizontal = 20.dp).selectableGroup()) {
         Text(stringResource(R.string.source_pick_title), style = Immersive.Headline, modifier = Modifier.padding(top = 4.dp))
-        Text(stringResource(R.string.source_pick_detail), style = Immersive.Caption.copy(color = Color.White.copy(alpha = 0.72f)),
+        Text(sourcePickerSubtitle(c.busyOp), style = Immersive.Caption.copy(color = Color.White.copy(alpha = 0.72f)),
             modifier = Modifier.padding(top = 2.dp, bottom = 10.dp))
         Column(Modifier.fillMaxWidth().clip(Immersive.Card).background(Immersive.Raised.copy(alpha = 0.92f))) {
             c.ids.forEachIndexed { i, id ->
-                ImmersiveChoiceRow(c.names[id] ?: id, selected = id == c.playing, detail = detailOf(c, id), onClick = { pick(id) })
+                ImmersiveChoiceRow(c.names[id] ?: id, selected = id == c.playing, detail = detailOf(c, id), enabled = !c.busy, onClick = { pick(id) })
                 if (i < c.ids.lastIndex || c.lead != null) Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(0.5.dp).background(Immersive.Separator))
             }
             if (c.lead != null) ImmersiveGroupRow(stringResource(R.string.source_pick_reset), detail = stringResource(R.string.source_pick_reset_detail),
-                icon = Icons.Rounded.Restore, onClick = reset)
+                icon = Icons.Rounded.Restore, enabled = !c.busy, onClick = reset)
         }
     }
 }
@@ -134,26 +159,26 @@ private fun ClassicSourcePicker(c: SourceChoices, pick: (String) -> Unit, reset:
     Column(modifier.fillMaxWidth().selectableGroup()) {
         Text(stringResource(R.string.source_pick_title), color = AppText, fontSize = 17.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-        Text(stringResource(R.string.source_pick_detail), color = AppMuted, fontSize = 13.sp,
+        Text(sourcePickerSubtitle(c.busyOp), color = AppMuted, fontSize = 13.sp,
             modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp))
         for (id in c.ids) {
             val on = id == c.playing
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                    .selectable(selected = on, role = Role.RadioButton, onClick = { pick(id) })
+                    .selectable(selected = on, enabled = !c.busy, role = Role.RadioButton, onClick = { pick(id) })
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
-                RadioButton(selected = on, onClick = null, modifier = Modifier.padding(horizontal = 8.dp),
+                RadioButton(selected = on, onClick = null, enabled = !c.busy, modifier = Modifier.padding(horizontal = 8.dp),
                     colors = RadioButtonDefaults.colors(selectedColor = AppAccent, unselectedColor = AppMuted))
                 Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(c.names[id] ?: id, color = if (on) AppAccent else AppText, fontSize = 16.sp)
+                    Text(c.names[id] ?: id, color = if (c.busy) AppMuted else if (on) AppAccent else AppText, fontSize = 16.sp)
                     detailOf(c, id)?.let { Text(it, color = if (id == c.lead) AppAccent else AppMuted, fontSize = 12.sp) }
                 }
             }
         }
-        if (c.lead != null) TextButton(onClick = reset, modifier = Modifier.padding(horizontal = 8.dp)) {
-            Text(stringResource(R.string.source_pick_reset), color = AppAccent, fontSize = 14.sp)
+        if (c.lead != null) TextButton(onClick = reset, enabled = !c.busy, modifier = Modifier.padding(horizontal = 8.dp)) {
+            Text(stringResource(R.string.source_pick_reset), color = if (c.busy) AppMuted else AppAccent, fontSize = 14.sp)
         }
     }
 }

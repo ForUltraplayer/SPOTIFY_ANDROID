@@ -782,6 +782,12 @@ object Extensions {
     /** An audio-source extension is turned on (running or not yet): a session of theirs goes back to them. */
     fun audioSourceOn(): Boolean = isReady && _registry.value.extensions.any { it.enabled && Action.AUDIO_SOURCE.key in it.granted }
 
+    /** True when at least one audio-source extension is installed (even if disabled or below Spotify). */
+    fun hasInstalledAudioSource(): Boolean {
+        providedState.value
+        return isReady && savedSourceLine(Action.AUDIO_SOURCE).any { it != SPOTIFY_SOURCE }
+    }
+
     /** The app is still starting the extensions on at launch, an audio source among them. */
     private fun startingAudioSource(): Boolean =
         !audioStarted.isCompleted && _registry.value.extensions.any { it.enabled && Action.AUDIO_SOURCE.key in it.granted }
@@ -930,11 +936,11 @@ object Extensions {
      */
     suspend fun audio(track: TrackInfo, timeoutMs: Long = AUDIO_MS, ahead: Boolean = false): AudioStream? {
         if (!isReady) return null
-        val attempt = attempts.start(track.id, track.title, ahead)
+        val attempt = attempts.start(track.id, track.title, ahead); bumpAttempts()
         // None had it a moment ago: not asked again (a queue reaching it, a replay, a resume).
         if (misses.skips(track.id, ahead)) {
             Logbook.log("audio: ${track.title}${if (ahead) " (ahead)" else ""} not asked again: no extension had it under a minute ago")
-            attempts.update(attempt) { it.copy(fallback = "Spotify: no extension had it under a minute ago, not asked again") }
+            attempts.update(attempt) { it.copy(fallback = "Spotify: no extension had it under a minute ago, not asked again") }; bumpAttempts()
             return null
         }
         // Picked right after launch: the audio sources still loading are waited for, not skipped.
@@ -948,7 +954,7 @@ object Extensions {
         // Without it the sources would say "not found" (they match by it): not a miss of the song,
         // nothing recorded, the caller falls back for now and the song is asked again later.
         if (withIsrc.isrc.isNullOrBlank() && !app.myspoti.host.android.MyspotiRuntime.api.ready.value) {
-            attempts.update(attempt) { it.copy(fallback = "Spotify: no ISRC yet (Spotify not ready)") }
+            attempts.update(attempt) { it.copy(fallback = "Spotify: no ISRC yet (Spotify not ready)") }; bumpAttempts()
             return null
         }
         val input = AudioQuery.toJson(withIsrc, ahead)
@@ -962,7 +968,7 @@ object Extensions {
             }
         val asked = available(Hook.AUDIO_SOURCE, skipped)
         if (asked.isEmpty()) {
-            attempts.update(attempt) { it.copy(asked = skipped.toList(), fallback = "Spotify: no source to ask") }
+            attempts.update(attempt) { it.copy(asked = skipped.toList(), fallback = "Spotify: no source to ask") }; bumpAttempts()
             return null
         }
         val label = "${track.title}${if (ahead) " (ahead)" else ""}"
@@ -972,7 +978,7 @@ object Extensions {
         // All asked at once; a slow source above one that answered is waited for briefly, not to its limit.
         val found = HookDispatch.firstInOrderWithin(asked, AUDIO_GRACE_MS) { (id, rt) ->
             val a = ask(id, rt, Hook.AUDIO_SOURCE, input, timeoutMs, AudioStream::parse)
-            answers[id] = PlayAttempt.Ask(id, a.outcome.key, a.ms, detail = a.outcome.detail)
+            answers[id] = PlayAttempt.Ask(id, a.outcome.key, a.ms, detail = ExtensionScan.detailOf(a.outcome))
             a.value
         }
         val ms = System.currentTimeMillis() - t0
@@ -980,7 +986,7 @@ object Extensions {
         val all = skipped + asked.map { (id, _) -> answers[id] ?: PlayAttempt.Ask(id, Outcome.Skipped().key, ms, "not needed: another source answered first") }
         if (found == null) {
             Logbook.log("audio: no extension had $label ($ms ms)"); misses.record(track.id, ahead)
-            attempts.update(attempt) { it.copy(asked = all, fallback = "Spotify: no extension had it") }
+            attempts.update(attempt) { it.copy(asked = all, fallback = "Spotify: no extension had it") }; bumpAttempts()
             return null
         }
         misses.forget(track.id)
@@ -988,8 +994,325 @@ object Extensions {
         log(c.first, "audio for ${track.title} ($ms ms)")
         did(Area.AUDIO, c.first, "Audio of ${track.title} from ${c.second.manifest.name}")
         val own = qualityLine(c.first, app.myspoti.extensions.SettingSection.PLAYBACK)
-        attempts.update(attempt) { it.copy(asked = all, chosen = c.first, announced = a.qualityLabel(), sourceQuality = own) }
+        attempts.update(attempt) { it.copy(asked = all, chosen = c.first, announced = a.qualityLabel(), sourceQuality = own) }; bumpAttempts()
         return a.copy(providerId = c.first)
+    }
+
+    /** Result of a manual batch audio source scan ([scanAudio]). */
+    data class ManualScanResult(
+        val attemptId: Long?,
+        val stream: AudioStream?,
+        val items: List<ExtensionScanItem>,
+        val summaryReason: UnconnectedReason?,
+    )
+
+    /**
+     * Manual batch audio source scan for [track]:
+     * - Forgets recent misses for [track.id], bypasses [cooldown] when [options.bypassCooldown] is true,
+     *   and force re-probes inactive extensions when [options.reprobeInactive] is true.
+     * - Respects disabled extensions ([UnconnectedReason.DISABLED]) and extensions ordered below Spotify
+     *   ([UnconnectedReason.BELOW_SPOTIFY]): they are not queried, but reported with clear reasons.
+     * - Hybrid termination: returns immediately upon finding the highest-priority answer (cancelling
+     *   unfinished lower-priority extensions as [UnconnectedReason.NOT_NEEDED]), or collects every
+     *   eligible extension's failure reason when none succeeds.
+     * - Always records a standard [PlayAttempt] into [attempts] for consistent history and diagnostics.
+     */
+    suspend fun scanAudio(
+        track: TrackInfo,
+        options: ManualScanOptions = ManualScanOptions(),
+        onProgress: (done: Int, total: Int, items: List<ExtensionScanItem>) -> Unit = { _, _, _ -> },
+    ): ManualScanResult {
+        if (!isReady) return ManualScanResult(null, null, emptyList(), UnconnectedReason.STARTING)
+        misses.forget(track.id)
+        val attempt = attempts.start(track.id, track.title, ahead = false); bumpAttempts()
+        val preAsks = ConcurrentHashMap<String, PlayAttempt.Ask>()
+        val answers = ConcurrentHashMap<String, PlayAttempt.Ask>()
+        var entryIds: List<String> = emptyList()
+        try {
+            if (!audioStarted.isCompleted) {
+                val t0 = System.currentTimeMillis()
+                val loaded = withTimeoutOrNull(START_AUDIO_MS) { audioStarted.await() } != null
+                Logbook.log("audio: manual scan waited ${System.currentTimeMillis() - t0} ms for startup${if (loaded) "" else " (still loading)"}")
+            }
+
+            val r = _registry.value
+            val ordered = line(r, Action.AUDIO_SOURCE)
+            val spotifyIdx = ordered.indexOf(SPOTIFY_SOURCE).let { if (it < 0) ordered.size else it }
+            data class Entry(val orderIndex: Int, val ext: InstalledExtension, val aboveSpotify: Boolean)
+            val entries = mutableListOf<Entry>()
+            ordered.forEachIndexed { rawIdx, id ->
+                if (id == SPOTIFY_SOURCE) return@forEachIndexed
+                val ext = r.find(id) ?: return@forEachIndexed
+                entries += Entry(entries.size, ext, rawIdx < spotifyIdx)
+            }
+            entryIds = entries.map { it.ext.id }
+
+            val itemMap = ConcurrentHashMap<String, ExtensionScanItem>()
+            val candidates = mutableListOf<Triple<String, ExtensionRuntime, Int>>()
+
+            for (e in entries) {
+                val ext = e.ext
+                when {
+                    !ext.enabled -> {
+                        itemMap[ext.id] = ExtensionScanItem(
+                            extensionId = ext.id,
+                            name = ext.name,
+                            orderIndex = e.orderIndex,
+                            status = ScanStatus.SKIPPED,
+                            reason = UnconnectedReason.DISABLED,
+                            detail = ExtensionScan.maskDetail(ext.disabledReason),
+                        )
+                        preAsks[ext.id] = PlayAttempt.Ask(
+                            ext.id,
+                            Outcome.Skipped().key,
+                            0,
+                            ext.disabledReason?.let { "disabled: $it" } ?: "disabled",
+                        )
+                    }
+                    !e.aboveSpotify -> {
+                        itemMap[ext.id] = ExtensionScanItem(
+                            extensionId = ext.id,
+                            name = ext.name,
+                            orderIndex = e.orderIndex,
+                            status = ScanStatus.SKIPPED,
+                            reason = UnconnectedReason.BELOW_SPOTIFY,
+                        )
+                        preAsks[ext.id] = PlayAttempt.Ask(ext.id, Outcome.Skipped().key, 0, "below Spotify")
+                    }
+                    else -> {
+                        val rt = runtimes[ext.id]
+                        when {
+                            rt == null && !audioStarted.isCompleted -> {
+                                itemMap[ext.id] = ExtensionScanItem(
+                                    extensionId = ext.id,
+                                    name = ext.name,
+                                    orderIndex = e.orderIndex,
+                                    status = ScanStatus.SKIPPED,
+                                    reason = UnconnectedReason.STARTING,
+                                )
+                                preAsks[ext.id] = PlayAttempt.Ask(ext.id, Outcome.Skipped().key, 0, "still starting")
+                            }
+                            rt == null -> {
+                                itemMap[ext.id] = ExtensionScanItem(
+                                    extensionId = ext.id,
+                                    name = ext.name,
+                                    orderIndex = e.orderIndex,
+                                    status = ScanStatus.UNCONNECTED,
+                                    reason = UnconnectedReason.EXTENSION_ERROR,
+                                    detail = "not running",
+                                )
+                                preAsks[ext.id] = PlayAttempt.Ask(ext.id, Outcome.Bug().key, 0, detail = "not running")
+                            }
+                            rt.provides(Hook.AUDIO_SOURCE) -> {
+                                candidates += Triple(ext.id, rt, e.orderIndex)
+                                itemMap[ext.id] = ExtensionScanItem(
+                                    extensionId = ext.id,
+                                    name = ext.name,
+                                    orderIndex = e.orderIndex,
+                                    status = ScanStatus.RUNNING,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            fun snapshot(): List<ExtensionScanItem> = entries.mapNotNull { itemMap[it.ext.id] }.sortedBy { it.orderIndex }
+
+            if (candidates.isEmpty()) {
+                val allAsks = entries.mapNotNull { preAsks[it.ext.id] }
+                attempts.update(attempt) { it.copy(asked = allAsks, fallback = "Spotify: no source to ask") }; bumpAttempts()
+                val items = snapshot()
+                onProgress(0, 0, items)
+                return ManualScanResult(attempt, null, items, UnconnectedSummary.pick(items))
+            }
+
+            onProgress(0, candidates.size, snapshot())
+
+            val withIsrc = withIsrc(track)
+            if (withIsrc.isrc.isNullOrBlank() && !app.myspoti.host.android.MyspotiRuntime.api.ready.value) {
+                candidates.forEach { (id, rt, idx) ->
+                    itemMap[id] = ExtensionScanItem(
+                        extensionId = id,
+                        name = rt.manifest.name,
+                        orderIndex = idx,
+                        status = ScanStatus.SKIPPED,
+                        reason = UnconnectedReason.NO_ISRC_NOT_READY,
+                    )
+                }
+                val allAsks = entries.mapNotNull { preAsks[it.ext.id] }
+                attempts.update(attempt) { it.copy(asked = allAsks, fallback = "Spotify: no ISRC yet (Spotify not ready)") }; bumpAttempts()
+                val items = snapshot()
+                onProgress(candidates.size, candidates.size, items)
+                return ManualScanResult(attempt, null, items, UnconnectedReason.NO_ISRC_NOT_READY)
+            }
+
+            if (options.reprobeInactive) {
+                val inactiveOnes = candidates.filter { (id, _, _) -> health.inactive(id) }
+                if (inactiveOnes.isNotEmpty()) {
+                    withTimeoutOrNull(STATUS_MS + 500) {
+                        kotlinx.coroutines.coroutineScope {
+                            inactiveOnes.map { (id, rt, _) -> async { forceProbe(id, rt) } }.forEach { it.await() }
+                        }
+                    }
+                }
+            }
+
+            val toAsk = mutableListOf<Triple<String, ExtensionRuntime, Int>>()
+            for (c in candidates) {
+                val (id, rt, idx) = c
+                if (health.inactive(id)) {
+                    val detail = health.last(id)?.detail
+                    val why = "inactive: ${detail ?: "no detail"}"
+                    Logbook.log("audio: manual scan $id skipped ($why)")
+                    itemMap[id] = ExtensionScanItem(
+                        extensionId = id,
+                        name = rt.manifest.name,
+                        orderIndex = idx,
+                        status = ScanStatus.SKIPPED,
+                        reason = UnconnectedReason.INACTIVE,
+                        detail = ExtensionScan.maskDetail(detail),
+                    )
+                    preAsks[id] = PlayAttempt.Ask(id, Outcome.Skipped().key, 0, why)
+                    continue
+                }
+                if (!options.bypassCooldown) {
+                    val cd = cooldown.reason(id)
+                    if (cd != null) {
+                        val why = "set aside: $cd"
+                        Logbook.log("audio: manual scan $id skipped ($why)")
+                        itemMap[id] = ExtensionScanItem(
+                            extensionId = id,
+                            name = rt.manifest.name,
+                            orderIndex = idx,
+                            status = ScanStatus.SKIPPED,
+                            reason = UnconnectedReason.COOLDOWN,
+                            detail = ExtensionScan.maskDetail(cd),
+                        )
+                        preAsks[id] = PlayAttempt.Ask(id, Outcome.Skipped().key, 0, why)
+                        continue
+                    }
+                }
+                toAsk += c
+            }
+
+            if (toAsk.isEmpty()) {
+                val allAsks = entries.mapNotNull { preAsks[it.ext.id] }
+                attempts.update(attempt) { it.copy(asked = allAsks, fallback = "Spotify: no source to ask") }; bumpAttempts()
+                val items = snapshot()
+                onProgress(0, 0, items)
+                return ManualScanResult(attempt, null, items, UnconnectedSummary.pick(items))
+            }
+
+            val input = AudioQuery.toJson(withIsrc, ahead = false)
+            Logbook.log("audio: manual scan asked ${toAsk.joinToString { it.first }} for ${track.title}")
+            val t0 = System.currentTimeMillis()
+            val doneCount = java.util.concurrent.atomic.AtomicInteger(0)
+            onProgress(0, toAsk.size, snapshot())
+
+            val found = HookDispatch.firstInOrderWithin(toAsk, options.graceMs) { (id, rt, idx) ->
+                val a = ask(id, rt, Hook.AUDIO_SOURCE, input, options.timeoutMs, AudioStream::parse)
+                val detail = ExtensionScan.detailOf(a.outcome)
+                answers[id] = PlayAttempt.Ask(id, a.outcome.key, a.ms, detail = detail)
+                itemMap[id] = ExtensionScan.itemFromOutcome(
+                    extensionId = id,
+                    name = rt.manifest.name,
+                    orderIndex = idx,
+                    outcome = a.outcome,
+                    elapsedMs = a.ms,
+                    announcedQuality = a.value?.qualityLabel(),
+                    connected = false,
+                )
+                onProgress(doneCount.incrementAndGet(), toAsk.size, snapshot())
+                a.value
+            }
+
+            val ms = System.currentTimeMillis() - t0
+            toAsk.forEach { (id, rt, idx) ->
+                if (!answers.containsKey(id)) {
+                    answers[id] = PlayAttempt.Ask(id, Outcome.Skipped().key, ms, "not needed: another source answered first")
+                    itemMap[id] = ExtensionScanItem(
+                        extensionId = id,
+                        name = rt.manifest.name,
+                        orderIndex = idx,
+                        status = ScanStatus.SKIPPED,
+                        reason = UnconnectedReason.NOT_NEEDED,
+                        elapsedMs = ms,
+                    )
+                }
+            }
+            val allAsks = entries.mapNotNull { preAsks[it.ext.id] ?: answers[it.ext.id] }
+
+            if (found == null) {
+                Logbook.log("audio: manual scan found no extension for ${track.title} ($ms ms)")
+                attempts.update(attempt) { it.copy(asked = allAsks, fallback = "Spotify: no extension had it") }; bumpAttempts()
+                val items = snapshot()
+                val summary = UnconnectedSummary.pick(items)
+                onProgress(toAsk.size, toAsk.size, items)
+                return ManualScanResult(attempt, null, items, summary)
+            }
+
+            val (winner, stream) = found
+            val (winId, winRt, winIdx) = winner
+            itemMap[winId] = itemMap[winId]?.copy(
+                status = ScanStatus.CONNECTED,
+                reason = null,
+                announcedQuality = stream.qualityLabel(),
+            ) ?: ExtensionScanItem(
+                extensionId = winId,
+                name = winRt.manifest.name,
+                orderIndex = winIdx,
+                status = ScanStatus.CONNECTED,
+                elapsedMs = ms,
+                announcedQuality = stream.qualityLabel(),
+            )
+            misses.forget(track.id)
+            log(winId, "audio for ${track.title} ($ms ms, manual scan)")
+            did(Area.AUDIO, winId, "Audio of ${track.title} from ${winRt.manifest.name}")
+            val own = qualityLine(winId, app.myspoti.extensions.SettingSection.PLAYBACK)
+            attempts.update(attempt) { it.copy(asked = allAsks, chosen = winId, announced = stream.qualityLabel(), sourceQuality = own) }; bumpAttempts()
+            val items = snapshot()
+            onProgress(toAsk.size, toAsk.size, items)
+            return ManualScanResult(attempt, stream.copy(providerId = winId), items, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            val partialAsks = entryIds.mapNotNull { preAsks[it] ?: answers[it] }
+            attempts.update(attempt) { it.copy(asked = partialAsks, fallback = "manual scan cancelled") }; bumpAttempts()
+            throw e
+        }
+    }
+
+    /**
+     * Excluded installed audio-source extensions (disabled or ordered below Spotify) for display alongside
+     * historical [PlayAttempt]s recorded by automatic scans.
+     */
+    fun excludedAudioScanItems(): List<ExtensionScanItem> {
+        if (!isReady) return emptyList()
+        val r = _registry.value
+        val ordered = line(r, Action.AUDIO_SOURCE)
+        val spotifyIdx = ordered.indexOf(SPOTIFY_SOURCE).let { if (it < 0) ordered.size else it }
+        val out = mutableListOf<ExtensionScanItem>()
+        ordered.forEachIndexed { rawIdx, id ->
+            if (id == SPOTIFY_SOURCE) return@forEachIndexed
+            val ext = r.find(id) ?: return@forEachIndexed
+            when {
+                !ext.enabled -> out += ExtensionScanItem(
+                    extensionId = ext.id,
+                    name = ext.name,
+                    orderIndex = out.size,
+                    status = ScanStatus.SKIPPED,
+                    reason = UnconnectedReason.DISABLED,
+                    detail = ExtensionScan.maskDetail(ext.disabledReason),
+                )
+                rawIdx > spotifyIdx -> out += ExtensionScanItem(
+                    extensionId = ext.id,
+                    name = ext.name,
+                    orderIndex = out.size,
+                    status = ScanStatus.SKIPPED,
+                    reason = UnconnectedReason.BELOW_SPOTIFY,
+                )
+            }
+        }
+        return out
     }
 
     /**
@@ -1001,37 +1324,50 @@ object Extensions {
     suspend fun audioFrom(id: String, track: TrackInfo): AudioStream? {
         if (!isReady) return null
         val rt = runtimes[id]?.takeIf { _registry.value.find(id)?.enabled == true && it.provides(Hook.AUDIO_SOURCE) && !health.inactive(id) } ?: return null
-        val attempt = attempts.start(track.id, track.title)
+        val attempt = attempts.start(track.id, track.title); bumpAttempts()
         val picked = "picked in the player for this session"
         cooldown.reason(id)?.let { why ->
-            attempts.update(attempt) { it.copy(asked = listOf(PlayAttempt.Ask(id, Outcome.Skipped().key, 0, "set aside: $why")), fallback = "the song goes on where it played") }
+            attempts.update(attempt) { it.copy(asked = listOf(PlayAttempt.Ask(id, Outcome.Skipped().key, 0, "set aside: $why")), fallback = "the song goes on where it played") }; bumpAttempts()
             return null
         }
         val a = ask(id, rt, Hook.AUDIO_SOURCE, AudioQuery.toJson(withIsrc(track), false), AUDIO_MS, AudioStream::parse)
-        val asked = listOf(PlayAttempt.Ask(id, a.outcome.key, a.ms, detail = listOfNotNull(picked, a.outcome.detail).joinToString("; ")))
+        val asked = listOf(PlayAttempt.Ask(id, a.outcome.key, a.ms, detail = listOfNotNull(picked, ExtensionScan.detailOf(a.outcome)).joinToString("; ")))
         val found = a.value ?: run {
             Logbook.log("audio: $id had no ${track.title} (${a.ms} ms), it goes on where it played")
-            attempts.update(attempt) { it.copy(asked = asked, fallback = "the song goes on where it played") }
+            attempts.update(attempt) { it.copy(asked = asked, fallback = "the song goes on where it played") }; bumpAttempts()
             return null
         }
         misses.forget(track.id)
         log(id, "audio for ${track.title} (${a.ms} ms, picked in the player)")
         did(Area.AUDIO, id, "Audio of ${track.title} from ${rt.manifest.name}")
         val own = qualityLine(id, app.myspoti.extensions.SettingSection.PLAYBACK)
-        attempts.update(attempt) { it.copy(asked = asked, chosen = id, announced = found.qualityLabel(), sourceQuality = own) }
+        attempts.update(attempt) { it.copy(asked = asked, chosen = id, announced = found.qualityLabel(), sourceQuality = own) }; bumpAttempts()
         return found.copy(providerId = id)
     }
 
     /** The last [PlayAttempt]s through the extensions (20), for "Why this source?" and the diagnostic report. */
     val attempts = PlayAttempts(capacity = 20)
 
+    private val _attemptTick = MutableStateFlow(0L)
+    /** Bumped whenever [attempts] changes, so sheets react live to automatic and manual scans. */
+    val attemptTick: StateFlow<Long> = _attemptTick.asStateFlow()
+    private fun bumpAttempts() { _attemptTick.value = _attemptTick.value + 1L }
+
     /** Notes what the player did with [trackId]'s latest attempt (its address opened, its format, an error). */
     fun noteAttempt(trackId: String?, change: (PlayAttempt) -> PlayAttempt) {
-        if (!trackId.isNullOrBlank()) runCatching { attempts.updateLatest(trackId, change) }
+        if (!trackId.isNullOrBlank()) {
+            runCatching { attempts.updateLatest(trackId, change) }
+            bumpAttempts()
+        }
     }
 
     /** The songs no extension had audio for lately, by Spotify id: forgotten when one is live again or changes. */
     private val misses = AudioMisses()
+
+    /** Forgets a recent miss for [trackId] so a manual rescan queries extensions again. */
+    fun forgetMiss(trackId: String) {
+        if (trackId.isNotBlank()) misses.forget(trackId)
+    }
 
     /** No extension had [trackId] under a minute ago, when it was to start: it is not asked again. */
     fun missedLately(trackId: String): Boolean = misses.skips(trackId, ahead = false)
@@ -1223,6 +1559,13 @@ object Extensions {
     }
 
     private fun probeAll() = runtimes.forEach { (id, rt) -> scope.launch { probe(id, rt) } }
+
+    /** Re-probes [id]'s `status` immediately, ignoring staleness (used when manual scan retries inactive sources). */
+    private suspend fun forceProbe(id: String, rt: ExtensionRuntime) {
+        probing[id]?.join()
+        if (runtimes[id] !== rt) return
+        probe(id, rt)
+    }
 
     /**
      * Before [hook] is asked: its extensions probed [STATUS_EVERY_MS] ago or more are probed again.
@@ -1468,7 +1811,61 @@ object Extensions {
     /** The extensions on at launch have all been started (or failed to). */
     private val started = kotlinx.coroutines.CompletableDeferred<Unit>()
     /** The audio-source extensions on at launch have been started (they start first). */
-    private val audioStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+    @Volatile private var audioStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+    /** Configures an isolated in-memory fixture for direct unit tests of [scanAudio]. */
+    internal fun installScanTestFixture(
+        testDir: File,
+        registry: Registry,
+        testPackages: Map<String, ExtensionPackage>,
+        testRuntimes: Map<String, ExtensionRuntime>,
+        audioStartedCompleted: Boolean = true,
+    ) {
+        dir = testDir
+        _registry.value = registry
+        _sessionSource.value = null
+        packages.clear()
+        packages.putAll(testPackages)
+        runtimes.values.forEach { runCatching { it.close() } }
+        runtimes.clear()
+        runtimes.putAll(testRuntimes)
+        attempts.clear()
+        misses.clear()
+        logs.clear()
+        settings.clear()
+        stores.clear()
+        probing.clear()
+        busy.clear()
+        audioStarted = kotlinx.coroutines.CompletableDeferred<Unit>().also { if (audioStartedCompleted) it.complete(Unit) }
+    }
+
+    internal fun setScanTestStatus(id: String, status: app.myspoti.extensions.ExtensionStatus) {
+        health.record(id, status)
+    }
+
+    internal fun setScanTestCooldown(id: String, outcome: Outcome) {
+        cooldown.note(id, outcome)
+    }
+
+    internal fun clearScanTestState(ids: Collection<String>) {
+        runtimes.values.forEach { runCatching { it.close() } }
+        runtimes.clear()
+        packages.clear()
+        ids.forEach { id ->
+            health.forget(id)
+            cooldown.forget(id)
+        }
+        _registry.value = Registry()
+        _sessionSource.value = null
+        attempts.clear()
+        misses.clear()
+        logs.clear()
+        settings.clear()
+        stores.clear()
+        probing.clear()
+        busy.clear()
+        audioStarted = kotlinx.coroutines.CompletableDeferred<Unit>().also { it.complete(Unit) }
+    }
 
     /**
      * Starts [e] unless that very package already runs. One start of an extension at a time: an

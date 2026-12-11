@@ -1,5 +1,8 @@
 package com.music.spotui.di
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +25,10 @@ import com.music.spotui.automix.MixPreparation
 object LocalPlayer {
     /** Local playback is the current source. */
     val active = mutableStateOf(false)
+    private val _readySignal = MutableStateFlow<Pair<String, Long>?>(null)
+    /** Emits `(trackId, seq)` whenever ExoPlayer reaches STATE_READY for an extension-streamed track. */
+    val readySignal: StateFlow<Pair<String, Long>?> = _readySignal.asStateFlow()
+    private val readySeq = java.util.concurrent.atomic.AtomicLong(0L)
     /** The play order, kept in step with the player's items (shuffle reorders it, see [setShuffle]). */
     private val tracks = mutableListOf<LocalTrack>()
     /** The order before shuffle, to go back to. */
@@ -155,7 +162,13 @@ object LocalPlayer {
             log("state ${stateName(state)} at ${p.currentPosition} ms, item ${p.currentMediaItemIndex + 1}/${p.mediaItemCount}")
             // Casting: this player keeps the queue only, stopped; the song plays on the device.
             if (CastPlayback.active && state != Player.STATE_IDLE) { p.stop(); return }
-            if (state == Player.STATE_READY) checkLength(p)
+            if (state == Player.STATE_READY) {
+                checkLength(p)
+                current()?.uri?.takeIf { it.scheme == com.music.spotui.extensions.ExtensionAudio.SCHEME }
+                    ?.lastPathSegment?.takeIf { it.isNotBlank() }?.let { tid ->
+                        _readySignal.value = tid to readySeq.incrementAndGet()
+                    }
+            }
             // A station's server that closes the stream: a drop like any other, never "the end".
             val station = current()?.takeIf { it.isRadio }
             if (state == Player.STATE_ENDED && station != null) { reconnectRadio(p, station); return }
@@ -265,7 +278,22 @@ object LocalPlayer {
 
     private val prefetch = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
 
-    private var ahead: kotlinx.coroutines.Job? = null
+    @Volatile private var ahead: kotlinx.coroutines.Job? = null
+
+    /** Cancels any in-flight next-song prefetch (e.g. while a manual audio source scan runs). */
+    fun pausePrefetch() {
+        ahead?.cancel()
+        ahead = null
+    }
+
+    /** Restarts next-song prefetch for the current local player item if active. */
+    fun resumePrefetch() {
+        handler.post {
+            val p = exo ?: return@post
+            if (!active.value || CastPlayback.active) return@post
+            prefetchNext(p)
+        }
+    }
 
     /**
      * Resolves the next item's audio ahead (ExtensionAudio keeps the answer for its data source),

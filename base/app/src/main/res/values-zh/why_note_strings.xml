@@ -8,4 +8,12 @@
     <string name="why_note_refused">已重新询问扩展：地址被拒绝（已过期或已删除）</string>
     <string name="why_note_set_aside">暂时搁置：%1$s</string>
     <string name="why_note_inactive">未启用：%1$s</string>
+    <string name="why_note_not_needed">无需查询：更高优先级的来源已先响应</string>
+    <string name="why_note_no_isrc">Spotify：尚无 ISRC（Spotify 未就绪）</string>
+    <string name="why_note_disabled">已关闭</string>
+    <string name="why_note_disabled_detail">已关闭：%1$s</string>
+    <string name="why_note_below_spotify">排序在 Spotify 之下</string>
+    <string name="why_note_starting">仍在启动中</string>
+    <string name="why_note_busy">正忙：%1$s</string>
+    <string name="why_note_scan_cancelled">手动扫描已取消</string>
 </resources>

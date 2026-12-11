@@ -8,4 +8,12 @@
     <string name="why_note_refused">拡張機能に再確認：アドレスが拒否されました（期限切れまたは削除）</string>
     <string name="why_note_set_aside">一時的に除外：%1$s</string>
     <string name="why_note_inactive">停止中：%1$s</string>
+    <string name="why_note_not_needed">不要：より優先度の高いソースが先に応答</string>
+    <string name="why_note_no_isrc">Spotify：ISRC未取得（Spotify準備中）</string>
+    <string name="why_note_disabled">オフ</string>
+    <string name="why_note_disabled_detail">オフ：%1$s</string>
+    <string name="why_note_below_spotify">順序がSpotifyより下</string>
+    <string name="why_note_starting">起動中</string>
+    <string name="why_note_busy">処理中：%1$s</string>
+    <string name="why_note_scan_cancelled">手動スキャンをキャンセル</string>
 </resources>

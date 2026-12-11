@@ -117,7 +117,15 @@ fun SongOptionsSheet(
         return
     }
     if (showQuality) {
-        QualitySheet(onDismiss = { showQuality = false; onDismiss() })
+        QualitySheet(
+            onNavigate = { route ->
+                showQuality = false
+                onDismiss()
+                com.music.spotui.ui.navigation.PlayerSheet.close()
+                navController.navigate(route)
+            },
+            onDismiss = { showQuality = false; onDismiss() },
+        )
         return
     }
     if (showCredits) {

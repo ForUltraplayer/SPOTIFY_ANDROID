@@ -21,7 +21,15 @@ import com.music.spotui.extensions.ExtensionAudio
  */
 @OptIn(UnstableApi::class)
 object ExtStreamCache {
-    private fun key(uri: Uri) = "ext:" + uri.lastPathSegment.orEmpty()
+    internal fun keyForTrack(trackId: String): String = "ext:$trackId"
+
+    private fun key(uri: Uri) = keyForTrack(uri.lastPathSegment.orEmpty())
+
+    /** Removes cached extension stream bytes for [trackId] so a rescan or switch fetches fresh audio. */
+    fun evict(context: Context, trackId: String) {
+        if (trackId.isBlank()) return
+        runCatching { SongPlayer.mediaCache(context.applicationContext).removeResource(keyForTrack(trackId)) }
+    }
 
     private fun cached(context: Context): CacheDataSource.Factory = CacheDataSource.Factory()
         .setCache(SongPlayer.mediaCache(context.applicationContext))

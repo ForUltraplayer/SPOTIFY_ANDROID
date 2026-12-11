@@ -22,10 +22,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -535,6 +540,11 @@ object SongPlayer {
         lastTrackPrefs().edit().clear().apply(); savedLast = ""; resumeWhenReady = false
         savedSource = com.music.spotui.data.preferences.LastSession.SOURCE_SPOTIFY; savedAtMs = 0L; restoredLocal = false
         _activeDevice.value = null; _sleepEndsAt.value = null; sleepFade?.cancel(); main.removeCallbacks(sleepFadeRunnable); sleepTrackId = null; spotifyFallbackId = null
+        cancelAudioScan(stale = true)
+        synchronized(scanLock) {
+            _scanState.value = com.music.spotui.extensions.ExtensionScanState.Idle
+            _sourceBusy.value = null
+        }
         // The Connect device picked was the account's that leaves: the next one starts on this phone.
         chosenRemote = null
         boundState?.let { state ->
@@ -739,6 +749,7 @@ object SongPlayer {
         if (item != null && trackChanged && playing && !adState.value && uri.startsWith(SPOTIFY_TRACK_PREFIX)) skipHidden(id, uri)
         currentContextUri = s.contextUri.orEmpty()
         if (item != null) { checkEndOfTrackTimer(id); currentTrackId = id }
+        if (trackChanged && scanGate.current()?.let { it.trackId != id } == true) cancelAudioScan(stale = true)
         _nowPlaying.value = NowPlaying(
             contextUri = s.contextUri.orEmpty(),
             contextName = s.contextName.orEmpty(),
@@ -1203,35 +1214,58 @@ object SongPlayer {
      * Spotify goes on with its own autoplay of related songs instead of, say, Liked Songs.
      * [engineShuffleOff]: the engine's shuffle goes off first, [order] being shuffled already (MixedPlayback).
      */
+    private enum class PlaySongLaunch {
+        EXTENSION,
+        SPOTIFY_DIRECT,
+        BLOCKED,
+    }
+
+    private enum class SwitchWaitOutcome {
+        ATTEMPT_SETTLED,
+        PLAYER_READY,
+        FALLBACK_TO_SPOTIFY,
+    }
+
     fun playSong(
         song: String, context: Context? = null, contextUri: String? = null, order: List<String>? = null, positionMs: Long? = null,
         songs: List<SongsModel>? = null, askExtensions: Boolean = true, alone: Boolean = false, engineShuffleOff: Boolean = false,
+        preserveScan: Boolean = false,
     ) {
+        playSongCore(song, context, contextUri, order, positionMs, songs, askExtensions, alone, engineShuffleOff, preserveScan)
+    }
+
+    private fun playSongCore(
+        song: String, context: Context? = null, contextUri: String? = null, order: List<String>? = null, positionMs: Long? = null,
+        songs: List<SongsModel>? = null, askExtensions: Boolean = true, alone: Boolean = false, engineShuffleOff: Boolean = false,
+        preserveScan: Boolean = false,
+    ): PlaySongLaunch {
         userActed()
         // Data saver on mobile data: Spotify can't stream, only downloads and Local Files play.
         if (com.music.spotui.data.DataSaver.active) {
+            if (!preserveScan) cancelAudioScan(stale = true)
             main.post {
                 android.widget.Toast.makeText(Graph.app, app.myspoti.engine.R.string.data_saver_blocked, android.widget.Toast.LENGTH_SHORT).show()
             }
-            return
+            return PlaySongLaunch.BLOCKED
         }
         val routedId = if (song.startsWith("episode:")) null else spotifyTrackIdForPlayback(song)
         if (askExtensions && com.music.spotui.extensions.AudioRoute.asks(routedId, com.music.spotui.extensions.Extensions.hasAudioSource())) {
             val ctx = if (alone) "" else (contextUri ?: contextRegistry[song]).orEmpty()
             val shuffle = isShuffleOn()
-            playThroughExtensions(routedId!!, songs?.firstOrNull { it.spotifyTrackId == routedId }, knownContextName(ctx), { playSong(song, context, contextUri, order, positionMs, askExtensions = false, alone = alone) }) { isLatest, shown ->
+            playThroughExtensions(routedId!!, songs?.firstOrNull { it.spotifyTrackId == routedId }, knownContextName(ctx), { playSong(song, context, contextUri, order, positionMs, askExtensions = false, alone = alone) }, preserveScan = preserveScan) { isLatest, shown ->
                 com.music.spotui.extensions.ExtensionAudio.route(routedId, songs, knownContextName(ctx), shuffle, ctx, isLatest, shown, positionMs ?: 0L)
             }
-            return
+            return PlaySongLaunch.EXTENSION
         }
         if (askExtensions && routedId != null) com.music.spotui.extensions.Extensions.audioSkipped()?.let {
             app.myspoti.host.android.Logbook.log("audio: $it, Spotify plays $routedId")
         }
         routeAsk.incrementAndGet(); routingState.value = null
+        if (!preserveScan) cancelAudioScan(stale = true)
         LocalPlayer.stop()
         cancelBurst()
         val episodeId = song.removePrefix("episode:").takeIf { song.startsWith("episode:") }
-        val trackId = episodeId ?: spotifyTrackIdForPlayback(song) ?: return
+        val trackId = episodeId ?: spotifyTrackIdForPlayback(song) ?: return PlaySongLaunch.SPOTIFY_DIRECT
         val itemUri = if (episodeId != null) "spotify:episode:$episodeId" else SPOTIFY_TRACK_PREFIX + trackId
         val ctx = if (alone) null else contextUri ?: contextRegistry[song]
         // What a smart shuffle ending brings back: the order of the last play that was not one.
@@ -1254,6 +1288,7 @@ object SongPlayer {
                 else api.player.play(itemUri)
             }
         }
+        return PlaySongLaunch.SPOTIFY_DIRECT
     }
 
     // ── A song sent to the audio-source extensions ──
@@ -1276,10 +1311,12 @@ object SongPlayer {
      */
     fun playThroughExtensions(
         trackId: String, song: SongsModel?, contextName: String, fallback: () -> Unit,
+        preserveScan: Boolean = false,
         play: suspend (isLatest: () -> Boolean, shown: (SongsModel) -> Unit) -> Boolean,
     ) {
         val ask = routeAsk.incrementAndGet()
         val isLatest = { routeAsk.get() == ask }
+        if (!preserveScan) cancelAudioScan(stale = true)
         spotifyFallbackId = null; fallbackRest = null
         cancelBurst()
         if (LocalPlayer.active.value) LocalPlayer.pause()
@@ -1310,18 +1347,25 @@ object SongPlayer {
      * at the pick does). False: it cannot (no Spotify id, data saver), the caller skips it.
      */
     fun playUnavailableOnSpotify(t: com.music.spotui.data.local.LocalTrack, positionMs: Long): Boolean =
-        playLocalOnSpotify(t, positionMs, "not available from extensions")
+        playLocalOnSpotify(t, positionMs, "not available from extensions", fromFailure = true)
 
-    private fun playLocalOnSpotify(t: com.music.spotui.data.local.LocalTrack, positionMs: Long, why: String): Boolean {
+    private fun playLocalOnSpotify(t: com.music.spotui.data.local.LocalTrack, positionMs: Long, why: String, fromFailure: Boolean = false): Boolean {
         val id = streamedTrackId(t)
         if (id.isBlank() || com.music.spotui.data.DataSaver.active) return false
+        clearDoneScan(id, keepFailureBanner = fromFailure)
+        val keepSwitching = fromFailure && synchronized(scanLock) {
+            (_scanState.value as? com.music.spotui.extensions.ExtensionScanState.Switching)?.trackId == id
+        }
+        if (keepSwitching) {
+            _switchFallbackSignal.value = id to switchFallbackSeq.incrementAndGet()
+        }
         app.myspoti.host.android.Logbook.log("local: ${t.title} $why, Spotify plays it")
         spotifyPlayed.add(id)
         spotifyFallbackId = id
         // The local queue after it, for the extensions to go on with once Spotify has played it.
         fallbackRest = Triple(id, LocalPlayer.upcoming().map { (_, u) -> localSong(u).copy(spotifyTrackId = LocalPlayer.spotifyIdOf(u)) }, LocalPlayer.contextName)
         playSong(buildSpotifyPlayQuery(id, t.title, t.artist), contextUri = LocalPlayer.contextUri.ifBlank { null },
-            positionMs = positionMs.takeIf { it > 0 }, askExtensions = false)
+            positionMs = positionMs.takeIf { it > 0 }, askExtensions = false, preserveScan = keepSwitching)
         watchFallback(id, t.title)
         return true
     }
@@ -1390,6 +1434,497 @@ object SongPlayer {
         }
     }
 
+    /** Mutual exclusion token between single-source picking and manual batch scanning/switching. */
+    sealed interface SourceOp {
+        data class Picking(val extensionId: String) : SourceOp
+        data class Scanning(val trackId: String) : SourceOp
+        data class Switching(val trackId: String, val extensionName: String) : SourceOp
+    }
+
+    private val _sourceBusy = MutableStateFlow<SourceOp?>(null)
+    /** Active source operation in the quality/why sheets (null when idle). */
+    val sourceBusy: StateFlow<SourceOp?> = _sourceBusy.asStateFlow()
+
+    private val _scanState = MutableStateFlow<com.music.spotui.extensions.ExtensionScanState>(com.music.spotui.extensions.ExtensionScanState.Idle)
+    /** Live state of manual batch audio source scanning. */
+    val scanState: StateFlow<com.music.spotui.extensions.ExtensionScanState> = _scanState.asStateFlow()
+
+    private val scanGate = com.music.spotui.extensions.ManualScanGate()
+    private val scanLock = Any()
+    @Volatile private var scanJob: kotlinx.coroutines.Job? = null
+    private val scanUiVisibleCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val _switchFallbackSignal = MutableStateFlow<Pair<String, Long>?>(null)
+    private val switchFallbackSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** Marks that a quality/why sheet observing scan progress is currently visible on screen. */
+    fun enterScanUi() {
+        scanUiVisibleCount.incrementAndGet()
+    }
+
+    /** Marks that a quality/why sheet has closed. */
+    fun leaveScanUi() {
+        scanUiVisibleCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+    }
+
+    /** True while at least one quality/why sheet is open on screen. */
+    fun isScanUiVisible(): Boolean = scanUiVisibleCount.get() > 0
+
+    private fun isScanBusyOp(op: SourceOp?): Boolean = op is SourceOp.Scanning || op is SourceOp.Switching
+
+    private fun isInFlightScanState(state: com.music.spotui.extensions.ExtensionScanState): Boolean =
+        state is com.music.spotui.extensions.ExtensionScanState.Scanning ||
+            state is com.music.spotui.extensions.ExtensionScanState.Switching
+
+    private fun finishScanLocked(ticket: com.music.spotui.extensions.ManualScanGate.Ticket, job: kotlinx.coroutines.Job?) {
+        scanGate.finish(ticket)
+        if (job == null || scanJob === job) scanJob = null
+        if (isScanBusyOp(_sourceBusy.value)) _sourceBusy.value = null
+    }
+
+    private fun maybeShowBackgroundScanToast(done: com.music.spotui.extensions.ExtensionScanState.Done) {
+        if (!com.music.spotui.extensions.ExtensionScan.shouldShowBackgroundToast(done, isScanUiVisible())) return
+        val appCtx = runCatching { Graph.app }.getOrNull() ?: return
+        val message = when {
+            done.switchedToId != null -> {
+                val name = com.music.spotui.extensions.Extensions.registry.value.find(done.switchedToId)?.name ?: done.switchedToId
+                appCtx.getString(app.myspoti.engine.R.string.ext_scan_switched, name)
+            }
+            done.summaryReason != null -> {
+                val reason = appCtx.getString(com.music.spotui.ui.components.summaryReasonRes(done.summaryReason))
+                appCtx.getString(app.myspoti.engine.R.string.ext_scan_none_available, reason)
+            }
+            else -> return
+        }
+        main.post {
+            runCatching { android.widget.Toast.makeText(appCtx, message, android.widget.Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    /** Clears a completed manual scan banner once playback falls back or switches source. */
+    private fun clearDoneScan(trackId: String? = null, keepFailureBanner: Boolean = false) {
+        synchronized(scanLock) {
+            val cur = _scanState.value as? com.music.spotui.extensions.ExtensionScanState.Done ?: return
+            if (keepFailureBanner && cur.switchedToId == null && !cur.cancelled && cur.summaryReason != null) return
+            if (trackId == null || cur.trackId == trackId) {
+                _scanState.value = com.music.spotui.extensions.ExtensionScanState.Idle
+            }
+        }
+    }
+
+    /** Clears the session-level Spotify fallback marker for [trackId] so extensions can take it again. */
+    fun clearSpotifyPlayed(trackId: String) {
+        if (trackId.isNotBlank()) spotifyPlayed.remove(trackId)
+    }
+
+    /** Returns an environment/global block preventing audio source scanning right now, or null if allowed. */
+    fun scanBlockReason(): com.music.spotui.extensions.UnconnectedReason? = when {
+        com.music.spotui.data.DataSaver.active -> com.music.spotui.extensions.UnconnectedReason.DATA_SAVER
+        !com.music.spotui.data.offline.OfflineStore.isOnline(Graph.app) -> com.music.spotui.extensions.UnconnectedReason.OFFLINE
+        _activeDevice.value != null -> com.music.spotui.extensions.UnconnectedReason.REMOTE_DEVICE
+        com.music.spotui.cast.CastPlayback.active -> com.music.spotui.extensions.UnconnectedReason.CAST_ACTIVE
+        MyspotiRuntime.isStarted && MyspotiRuntime.spotify.jam.member -> com.music.spotui.extensions.UnconnectedReason.JAM_MEMBER
+        else -> null
+    }
+
+    /** Resolves the currently playing track eligible for extension audio scanning (null for episodes, downloads, local files). */
+    private fun currentScannableTrack(): Pair<String, SongsModel>? {
+        if (LocalPlayer.active.value) {
+            val t = LocalPlayer.current() ?: return null
+            if (t.speech || t.uri.scheme != com.music.spotui.extensions.ExtensionAudio.SCHEME) return null
+            val id = streamedTrackId(t)
+            if (id.isBlank()) return null
+            return id to localSong(t)
+        }
+        val np = _nowPlaying.value
+        if (!np.uri.startsWith(SPOTIFY_TRACK_PREFIX)) return null
+        val id = trackIdOf(np.uri)
+        if (id.isBlank() || com.music.spotui.data.offline.OfflineStore.isDownloaded(id)) return null
+        val song = _queue.value.current?.takeIf { it.spotifyTrackId == id }
+            ?: boundState?.let { st ->
+                SongsModel(
+                    id = songIdFor(id, np.uri),
+                    title = st.title.value.ifBlank { id },
+                    album = st.album.value,
+                    singer = st.singer.value,
+                    coverUri = st.coverUri.value,
+                    url = np.uri,
+                    durationMs = durationMs.toInt(),
+                    spotifyTrackId = id,
+                )
+            }
+            ?: SongsModel(
+                id = songIdFor(id, np.uri),
+                title = id,
+                album = "",
+                singer = "",
+                coverUri = "",
+                url = np.uri,
+                durationMs = durationMs.toInt(),
+                spotifyTrackId = id,
+            )
+        return id to song
+    }
+
+    /**
+     * Runs a single-flight manual batch scan of audio-source extensions for the currently playing track.
+     * Switches immediately when a higher-priority source answers (preserving position and play/pause),
+     * or publishes every eligible extension's failure reason when none succeeds.
+     */
+    fun scanAudioSources() {
+        val (trackId, song) = currentScannableTrack() ?: return
+        val blocked = scanBlockReason()
+        val ticket = synchronized(scanLock) {
+            if (_sourceBusy.value != null) return
+            if (blocked != null) {
+                _scanState.value = com.music.spotui.extensions.ExtensionScanState.Done(
+                    trackId = trackId,
+                    attemptId = null,
+                    switchedToId = null,
+                    summaryReason = blocked,
+                    items = emptyList(),
+                )
+                return
+            }
+            val next = scanGate.tryBegin(trackId, routeAsk.get()) ?: return
+            _sourceBusy.value = SourceOp.Scanning(trackId)
+            _scanState.value = com.music.spotui.extensions.ExtensionScanState.Scanning(trackId, 0, 0, emptyList())
+            next
+        }
+
+        val ext = com.music.spotui.extensions.Extensions
+        ext.forgetMiss(trackId)
+        clearSpotifyPlayed(trackId)
+        com.music.spotui.extensions.ExtensionAudio.forget(trackId)
+        com.music.spotui.extensions.ExtensionAudio.cancelPending(trackId)
+        LocalPlayer.pausePrefetch()
+        val hold = com.music.spotui.extensions.ExtensionAudio.beginManualScan()
+
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val myJob = coroutineContext[kotlinx.coroutines.Job]
+            try {
+                val info = ext.trackInfo(trackId, song.title, song.singer, song.album, song.durationMs.toLong(), song.coverUri)
+                val result = withContext(Dispatchers.IO) {
+                    com.music.spotui.data.offline.ExtStreamCache.evict(Graph.app, trackId)
+                    ext.scanAudio(info) { done, total, items ->
+                        synchronized(scanLock) {
+                            if (scanGate.isActive(ticket)) {
+                                _scanState.value = com.music.spotui.extensions.ExtensionScanState.Scanning(trackId, done, total, items)
+                            }
+                        }
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    val nowLocal = LocalPlayer.active.value
+                    val nowTrackId = if (nowLocal) LocalPlayer.current()?.let(::streamedTrackId).orEmpty() else trackIdOf(_nowPlaying.value.uri)
+                    var noStreamDone: com.music.spotui.extensions.ExtensionScanState.Done? = null
+                    val decision = synchronized(scanLock) {
+                        val d = scanGate.decideApply(ticket, nowTrackId, routeAsk.get(), routing, scanBlockReason())
+                        when (d) {
+                            com.music.spotui.extensions.ScanApplyDecision.CANCELLED -> d
+                            com.music.spotui.extensions.ScanApplyDecision.STALE_TRACK -> {
+                                finishScanLocked(ticket, myJob)
+                                _scanState.value = com.music.spotui.extensions.ExtensionScanState.Done(
+                                    trackId = trackId,
+                                    attemptId = result.attemptId,
+                                    switchedToId = null,
+                                    summaryReason = result.summaryReason,
+                                    items = result.items,
+                                    staleTrack = true,
+                                )
+                                d
+                            }
+                            com.music.spotui.extensions.ScanApplyDecision.APPLY -> {
+                                if (result.stream == null) {
+                                    finishScanLocked(ticket, myJob)
+                                    val done = com.music.spotui.extensions.ExtensionScanState.Done(
+                                        trackId = trackId,
+                                        attemptId = result.attemptId,
+                                        switchedToId = null,
+                                        summaryReason = result.summaryReason,
+                                        items = result.items,
+                                    )
+                                    _scanState.value = done
+                                    noStreamDone = done
+                                }
+                                d
+                            }
+                        }
+                    }
+
+                    if (decision == com.music.spotui.extensions.ScanApplyDecision.CANCELLED) return@withContext
+                    if (decision == com.music.spotui.extensions.ScanApplyDecision.STALE_TRACK) {
+                        app.myspoti.host.android.Logbook.log("audio: manual scan result for $trackId discarded (STALE_TRACK)")
+                        return@withContext
+                    }
+                    val stream = result.stream ?: run {
+                        noStreamDone?.let(::maybeShowBackgroundScanToast)
+                        return@withContext
+                    }
+
+                    val winnerId = stream.providerId.orEmpty()
+                    val winnerName = winnerId.takeIf { it.isNotBlank() }?.let { ext.registry.value.find(it)?.name ?: it }.orEmpty()
+                    val switchingItems = result.items.map { item ->
+                        if (item.extensionId == winnerId && item.status == com.music.spotui.extensions.ScanStatus.CONNECTED) {
+                            item.copy(status = com.music.spotui.extensions.ScanStatus.AVAILABLE)
+                        } else {
+                            item
+                        }
+                    }
+                    val enteredSwitching = synchronized(scanLock) {
+                        if (!scanGate.isActive(ticket)) {
+                            false
+                        } else {
+                            _sourceBusy.value = SourceOp.Switching(trackId, winnerName)
+                            _scanState.value = com.music.spotui.extensions.ExtensionScanState.Switching(
+                                trackId = trackId,
+                                attemptId = result.attemptId,
+                                extensionId = winnerId,
+                                extensionName = winnerName,
+                                items = switchingItems,
+                            )
+                            true
+                        }
+                    }
+                    if (!enteredSwitching) return@withContext
+
+                    withContext(Dispatchers.IO) {
+                        com.music.spotui.data.offline.ExtStreamCache.evict(Graph.app, trackId)
+                    }
+                    if (!synchronized(scanLock) { scanGate.isActive(ticket) }) return@withContext
+
+                    val readyBefore = LocalPlayer.readySignal.value?.second ?: 0L
+                    val fallbackBefore = _switchFallbackSignal.value?.second ?: 0L
+                    clearSpotifyPlayed(trackId)
+                    com.music.spotui.extensions.ExtensionAudio.use(trackId, stream)
+
+                    var launchBlockReason: com.music.spotui.extensions.UnconnectedReason? = null
+                    var staleOrNonExtensionRoute = false
+                    val launched: Boolean = if (nowLocal) {
+                        val reopened = LocalPlayer.reopen()
+                        if (!reopened && (!LocalPlayer.active.value || LocalPlayer.current()?.let(::streamedTrackId) != trackId)) {
+                            staleOrNonExtensionRoute = true
+                        }
+                        reopened
+                    } else {
+                        val np = _nowPlaying.value
+                        val q = _queue.value
+                        val songs = (listOfNotNull(q.current) + (q.queued + q.nextUp).map { it.song })
+                            .takeIf { l -> l.any { it.spotifyTrackId == trackId } }
+                        if (!isPlaying()) {
+                            var switchResult = SourceSwitch.NEXT_SONG
+                            putPausedOnExtension(trackId, songs ?: listOf(song)) { switchResult = it }
+                            if (switchResult != SourceSwitch.PLAYING) {
+                                launchBlockReason = scanBlockReason()
+                                if (launchBlockReason == null) staleOrNonExtensionRoute = true
+                            }
+                            switchResult == SourceSwitch.PLAYING
+                        } else {
+                            try {
+                                when (
+                                    playSongCore(
+                                        np.uri,
+                                        contextUri = np.contextUri.ifBlank { null },
+                                        positionMs = getCurrentPosition(),
+                                        songs = songs ?: listOf(song),
+                                        preserveScan = true,
+                                    )
+                                ) {
+                                    PlaySongLaunch.EXTENSION -> true
+                                    PlaySongLaunch.BLOCKED -> {
+                                        launchBlockReason = scanBlockReason() ?: com.music.spotui.extensions.UnconnectedReason.DATA_SAVER
+                                        false
+                                    }
+                                    PlaySongLaunch.SPOTIFY_DIRECT -> {
+                                        launchBlockReason = scanBlockReason()
+                                        staleOrNonExtensionRoute = true
+                                        false
+                                    }
+                                }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                app.myspoti.host.android.Logbook.log("audio: manual scan playSong failed for $trackId: $t")
+                                false
+                            }
+                        }
+                    }
+
+                    if (!launched) {
+                        var failedDone: com.music.spotui.extensions.ExtensionScanState.Done? = null
+                        synchronized(scanLock) {
+                            if (scanGate.isActive(ticket)) {
+                                finishScanLocked(ticket, myJob)
+                                val nextState = com.music.spotui.extensions.ExtensionScan.settleLaunchFailure(
+                                    trackId = trackId,
+                                    scanAttemptId = result.attemptId,
+                                    switchingItems = switchingItems,
+                                    blockReason = launchBlockReason ?: scanBlockReason(),
+                                    staleOrNonExtensionRoute = staleOrNonExtensionRoute,
+                                )
+                                _scanState.value = nextState
+                                failedDone = nextState as? com.music.spotui.extensions.ExtensionScanState.Done
+                            }
+                        }
+                        failedDone?.let(::maybeShowBackgroundScanToast)
+                        return@withContext
+                    }
+
+                    // Keep Switching state until ExoPlayer opens the stream (including 401/403/404/410
+                    // re-resolve retries), reaches STATE_READY (e.g. cache hit), or confirms Spotify fallback.
+                    val waitOutcome = withTimeoutOrNull(SWITCH_OPEN_TIMEOUT_MS) {
+                        kotlinx.coroutines.flow.merge(
+                            ext.attemptTick.map {
+                                if (com.music.spotui.extensions.ExtensionScan.findSettledAttempt(ext.attempts.last(), trackId, result.attemptId) != null) {
+                                    SwitchWaitOutcome.ATTEMPT_SETTLED
+                                } else {
+                                    null
+                                }
+                            },
+                            LocalPlayer.readySignal.map { sig ->
+                                if (sig != null && sig.first == trackId && sig.second > readyBefore) {
+                                    SwitchWaitOutcome.PLAYER_READY
+                                } else {
+                                    null
+                                }
+                            },
+                            _switchFallbackSignal.map { sig ->
+                                if (sig != null && sig.first == trackId && sig.second > fallbackBefore) {
+                                    SwitchWaitOutcome.FALLBACK_TO_SPOTIFY
+                                } else {
+                                    null
+                                }
+                            },
+                        ).first { it != null }
+                    }
+
+                    val finalDone: com.music.spotui.extensions.ExtensionScanState.Done? = synchronized(scanLock) {
+                        if (!scanGate.isActive(ticket)) {
+                            null
+                        } else {
+                            finishScanLocked(ticket, myJob)
+                            val nameOf = { id: String -> ext.registry.value.find(id)?.name ?: id }
+                            val excluded = ext.excludedAudioScanItems()
+                            val fallbackTriggered = waitOutcome == SwitchWaitOutcome.FALLBACK_TO_SPOTIFY ||
+                                (_switchFallbackSignal.value?.let { it.first == trackId && it.second > fallbackBefore } == true)
+                            val playerReady = waitOutcome == SwitchWaitOutcome.PLAYER_READY ||
+                                (LocalPlayer.readySignal.value?.let { it.first == trackId && it.second > readyBefore } == true)
+                            val done = com.music.spotui.extensions.ExtensionScan.settleSwitching(
+                                trackId = trackId,
+                                scanAttemptId = result.attemptId,
+                                requestedExtensionId = stream.providerId,
+                                scanItems = result.items,
+                                switchingItems = switchingItems,
+                                attemptsNewestFirst = ext.attempts.last(),
+                                localActive = LocalPlayer.active.value,
+                                localTrackId = LocalPlayer.current()?.let(::streamedTrackId),
+                                currentProviderId = com.music.spotui.extensions.ExtensionAudio.providerOf(trackId),
+                                playerReady = playerReady,
+                                fallbackToSpotify = fallbackTriggered,
+                                nameOf = nameOf,
+                                excludedItems = excluded,
+                            )
+                            _scanState.value = done
+                            done
+                        }
+                    }
+                    finalDone?.let(::maybeShowBackgroundScanToast)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                app.myspoti.host.android.Logbook.log("audio: manual scan failed for $trackId: $t")
+                withContext(Dispatchers.Main) {
+                    var errorDone: com.music.spotui.extensions.ExtensionScanState.Done? = null
+                    synchronized(scanLock) {
+                        if (scanGate.isActive(ticket)) {
+                            finishScanLocked(ticket, myJob)
+                            val done = com.music.spotui.extensions.ExtensionScanState.Done(
+                                trackId = trackId,
+                                attemptId = ext.attempts.latestAny(trackId)?.id,
+                                switchedToId = null,
+                                summaryReason = com.music.spotui.extensions.UnconnectedReason.EXTENSION_ERROR,
+                                items = emptyList(),
+                            )
+                            _scanState.value = done
+                            errorDone = done
+                        }
+                    }
+                    errorDone?.let(::maybeShowBackgroundScanToast)
+                }
+            } finally {
+                synchronized(scanLock) {
+                    if (scanGate.isActive(ticket)) {
+                        finishScanLocked(ticket, myJob)
+                        if (isInFlightScanState(_scanState.value)) {
+                            _scanState.value = com.music.spotui.extensions.ExtensionScanState.Idle
+                        }
+                    }
+                }
+                hold.release()
+                LocalPlayer.resumePrefetch()
+            }
+        }
+
+        val started = synchronized(scanLock) {
+            if (scanGate.isActive(ticket)) {
+                scanJob = job
+                true
+            } else {
+                false
+            }
+        }
+        if (started) {
+            job.start()
+        } else {
+            job.cancel()
+            hold.release()
+            LocalPlayer.resumePrefetch()
+        }
+    }
+
+    /** Cancels an active manual batch scan or switch; preserves partial results unless [stale] (track/output changed). */
+    fun cancelAudioScan(stale: Boolean = false) {
+        val jobToCancel: kotlinx.coroutines.Job?
+        synchronized(scanLock) {
+            val ticket = scanGate.cancel()
+            if (ticket == null) {
+                if (isInFlightScanState(_scanState.value)) {
+                    _scanState.value = com.music.spotui.extensions.ExtensionScanState.Idle
+                }
+                if (isScanBusyOp(_sourceBusy.value)) _sourceBusy.value = null
+                return
+            }
+            jobToCancel = scanJob
+            scanJob = null
+            if (isScanBusyOp(_sourceBusy.value)) _sourceBusy.value = null
+            val rawPrevItems = when (val cur = _scanState.value) {
+                is com.music.spotui.extensions.ExtensionScanState.Scanning -> cur.takeIf { it.trackId == ticket.trackId }?.items.orEmpty()
+                is com.music.spotui.extensions.ExtensionScanState.Switching -> cur.takeIf { it.trackId == ticket.trackId }?.items.orEmpty()
+                else -> emptyList()
+            }
+            val prevItems = rawPrevItems.map {
+                if (it.status == com.music.spotui.extensions.ScanStatus.RUNNING) {
+                    it.copy(status = com.music.spotui.extensions.ScanStatus.SKIPPED, reason = null)
+                } else {
+                    it
+                }
+            }
+            _scanState.value = if (stale) {
+                com.music.spotui.extensions.ExtensionScanState.Idle
+            } else {
+                com.music.spotui.extensions.ExtensionScanState.Done(
+                    trackId = ticket.trackId,
+                    attemptId = com.music.spotui.extensions.Extensions.attempts.latestAny(ticket.trackId)?.id,
+                    switchedToId = null,
+                    summaryReason = null,
+                    items = prevItems,
+                    cancelled = true,
+                )
+            }
+        }
+        jobToCancel?.cancel()
+    }
+
     /** What picking an audio source in the quality sheet did to the song playing ([switchSource]). */
     enum class SourceSwitch {
         /** The song plays from it, from where it was (or already did). */
@@ -1411,6 +1946,8 @@ object SongPlayer {
      * [spotifyDue]). [done] on the main thread.
      */
     fun switchSource(id: String, done: (SourceSwitch) -> Unit) {
+        if (_sourceBusy.value is SourceOp.Picking) return
+        if (isScanBusyOp(_sourceBusy.value)) cancelAudioScan()
         val ext = com.music.spotui.extensions.Extensions
         spotifyDue = null
         val local = LocalPlayer.active.value
@@ -1420,7 +1957,7 @@ object SongPlayer {
         val elsewhere = _activeDevice.value != null || routing || com.music.spotui.data.DataSaver.active || com.music.spotui.cast.CastPlayback.active
         if (id == com.music.spotui.extensions.SPOTIFY_SOURCE) {
             ext.setSessionSource(id)
-            done(when {
+            val result = when {
                 !local -> SourceSwitch.PLAYING
                 t == null || streamed.isBlank() || elsewhere -> SourceSwitch.NEXT_SONG
                 // Paused: it stays paused where it is, the user's next play plays it on Spotify from there.
@@ -1431,28 +1968,44 @@ object SongPlayer {
                 }
                 playLocalOnSpotify(t, LocalPlayer.position(), "picked in the player") -> SourceSwitch.PLAYING
                 else -> SourceSwitch.NEXT_SONG
-            })
+            }
+            clearDoneScan(trackId.ifBlank { null })
+            done(result)
             return
         }
-        if (local && streamed.isNotBlank() && com.music.spotui.extensions.ExtensionAudio.providerOf(streamed) == id) { ext.setSessionSource(id); done(SourceSwitch.PLAYING); return }
+        if (local && streamed.isNotBlank() && com.music.spotui.extensions.ExtensionAudio.providerOf(streamed) == id) {
+            ext.setSessionSource(id)
+            clearDoneScan(streamed)
+            done(SourceSwitch.PLAYING)
+            return
+        }
         val song = when {
             trackId.isBlank() || elsewhere -> null
             t != null -> localSong(t)
             else -> _queue.value.current?.takeIf { it.spotifyTrackId == trackId }
         }
-        if (song == null) { ext.setSessionSource(id); done(SourceSwitch.NEXT_SONG); return }
+        if (song == null) {
+            ext.setSessionSource(id)
+            clearDoneScan(trackId.ifBlank { null })
+            done(SourceSwitch.NEXT_SONG)
+            return
+        }
+        _sourceBusy.value = SourceOp.Picking(id)
         app.myspoti.host.android.Logbook.log("audio: ${song.title} asked to $id, picked in the player")
         scope.launch {
             val stream = runCatching {
                 ext.audioFrom(id, ext.trackInfo(trackId, song.title, song.singer, song.album, song.durationMs.toLong(), song.coverUri))
             }.getOrNull()
             main.post {
+                if (_sourceBusy.value is SourceOp.Picking) _sourceBusy.value = null
+                clearDoneScan(trackId)
                 if (stream == null) { done(SourceSwitch.MISSING); return@post }
                 ext.setSessionSource(id)
                 // Another song meanwhile: it plays as it was asked; the songs after it follow the new order.
                 val nowLocal = LocalPlayer.active.value
                 val nowId = if (nowLocal) LocalPlayer.current()?.let(::streamedTrackId).orEmpty() else trackIdOf(_nowPlaying.value.uri)
                 if (nowId != trackId || routing) { done(SourceSwitch.NEXT_SONG); return@post }
+                clearSpotifyPlayed(trackId)
                 com.music.spotui.extensions.ExtensionAudio.use(trackId, stream)
                 if (nowLocal) { done(if (LocalPlayer.reopen()) SourceSwitch.PLAYING else SourceSwitch.NEXT_SONG); return@post }
                 // Spotify played it: the extension plays it from there, the engine's queue after it, as a resume does.
@@ -1528,6 +2081,8 @@ object SongPlayer {
 
     /** How long before its end the last song is played by Spotify, so its autoplay goes on at once. */
     private const val END_LEAD_MS = 1_000L
+    /** Maximum wait for ExoPlayer to report stream open after a manual scan selects an extension. */
+    private const val SWITCH_OPEN_TIMEOUT_MS = 12_000L
 
     /**
      * The audio-source extensions changed (one installed, turned on, updated or removed, or the
@@ -2096,6 +2651,7 @@ object SongPlayer {
             return
         }
         routeAsk.incrementAndGet(); routingState.value = null
+        cancelAudioScan(stale = true)
         LocalPlayer.stop()
         val ctx = contextRegistry[songs.first().url]
         cancelBurst()
@@ -2690,6 +3246,7 @@ object SongPlayer {
         Haptics.confirm()
         chosenRemote = if (device.isSelf) null else device.id
         _activeDevice.value = if (device.isSelf) null else device
+        if (!device.isSelf) cancelAudioScan(stale = true)
         // A downloaded or streamed song plays in Myspoti's own player, which no other device can
         // reach: the device gets the same Spotify song, list and place, played by Spotify.
         val trackId = currentTrackId
@@ -3242,7 +3799,10 @@ object SongPlayer {
                 st.updateSongState(cover, song.title, song.singer, isPlaying, song.id, 0, song.album)
             }
             pushNotification(song.copy(coverUri = cover), liked)
-            if (songChanged) refreshCurrentLiked()
+            if (songChanged) {
+                refreshCurrentLiked()
+                if (scanGate.current()?.let { it.trackId != trackId } == true) cancelAudioScan(stale = true)
+            }
             com.music.spotui.extensions.Extensions.mirrorTick(isPlaying, uri)
             ConnectMirror.onLocal(t, isPlaying, pos, dur)
             val source = if (t.uri.scheme == "file") com.music.spotui.data.local.ListenHistory.Source.DOWNLOAD

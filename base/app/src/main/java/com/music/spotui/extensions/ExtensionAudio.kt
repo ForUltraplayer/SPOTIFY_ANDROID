@@ -43,6 +43,13 @@ object ExtensionAudio {
      */
     fun forgetAllBut(playing: String?) { known.keys.removeIf { it != playing } }
 
+    /** Drops the remembered answer for [trackId] from memory and disk (manual rescan). */
+    fun forget(trackId: String) {
+        if (trackId.isBlank()) return
+        known.remove(trackId)
+        Saved.remove(trackId)
+    }
+
     fun uri(s: SongsModel): Uri = Uri.Builder().scheme(SCHEME).authority("track").appendPath(s.spotifyTrackId)
         .appendQueryParameter("title", s.title).appendQueryParameter("artist", s.singer)
         .appendQueryParameter("album", s.album).appendQueryParameter("duration", s.durationMs.toString())
@@ -123,6 +130,15 @@ object ExtensionAudio {
             }
         }
 
+        fun remove(trackId: String) {
+            if (trackId.isBlank()) return
+            runCatching {
+                val p = prefs
+                val order = p.getString("order", "").orEmpty().split(',').filter { it.isNotBlank() && it != trackId }
+                p.edit().remove("a:$trackId").putString("order", order.joinToString(",")).apply()
+            }
+        }
+
         /** Puts the answers still good back in [known], once, before the first use of an answer. */
         fun load() {
             if (loaded) return
@@ -160,8 +176,38 @@ object ExtensionAudio {
     /** Asks that outlive a tap's wait (see [playList]). */
     private val late = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
 
-    /** Taps being answered ([playList]): asking ahead waits, the extension's one thread is theirs. */
+    /** In-flight late lookup jobs by track id so a manual rescan can cancel them cleanly. */
+    private val pendingLate = ConcurrentHashMap<String, java.util.concurrent.CopyOnWriteArrayList<kotlinx.coroutines.Job>>()
+
+    private fun trackLate(trackId: String, job: kotlinx.coroutines.Job) {
+        if (trackId.isBlank()) return
+        val list = pendingLate.computeIfAbsent(trackId) { java.util.concurrent.CopyOnWriteArrayList() }
+        list.add(job)
+        job.invokeOnCompletion {
+            list.remove(job)
+            if (list.isEmpty()) pendingLate.remove(trackId, list)
+        }
+    }
+
+    /** Taps being answered ([playList]) and active manual scans: asking ahead waits, the extension's one thread is theirs. */
     private val picking = java.util.concurrent.atomic.AtomicInteger()
+
+    /** Suppresses background [warm] asks while a manual batch scan runs; call release() in finally. */
+    fun beginManualScan(): ManualScanHold {
+        picking.incrementAndGet()
+        return ManualScanHold { picking.decrementAndGet() }
+    }
+
+    /** True while a user tap or manual scan holds priority over background [warm] asks. */
+    fun isManualPriority(): Boolean = picking.get() > 0
+
+    /** Cancels in-flight late/awaited/asking lookups for [trackId] so they cannot race with a manual scan. */
+    fun cancelPending(trackId: String) {
+        if (trackId.isBlank()) return
+        pendingLate.remove(trackId)?.forEach { it.cancel() }
+        awaited.remove(trackId)
+        asking.remove(trackId)?.complete(null)
+    }
 
     /**
      * A page just opened: the first of its [songs] are asked ahead, and a DASH answer's index and
@@ -283,18 +329,19 @@ object ExtensionAudio {
             val ask = if (cached != null) null else late.async {
                 Extensions.audio(info, timeoutMs = Extensions.AUDIO_MS)
                     ?: if (wasStarting && Extensions.awaitStarted(START_WAIT_MS)) Extensions.audio(info, timeoutMs = Extensions.AUDIO_MS) else null
-            }
+            }.also { trackLate(picked.spotifyTrackId, it) }
             val first = try {
                 cached ?: withTimeoutOrNull(Extensions.PICK_AUDIO_MS + 1_000) { ask!!.await() }
             } finally { picking.decrementAndGet() } ?: run {
                 if (ask != null && !ask.isCompleted) {
                     app.myspoti.host.android.Logbook.log("audio: no extension audio for ${picked.title} within ${(Extensions.PICK_AUDIO_MS + 1_000) / 1000} s: Spotify plays it, the extension's answer is still awaited")
                     awaited.add(picked.spotifyTrackId)
-                    late.launch {
+                    val waitJob = late.launch {
                         val s = try { runCatching { ask.await() }.getOrNull() } finally { awaited.remove(picked.spotifyTrackId) } ?: return@launch
                         keep(picked.spotifyTrackId, s)
                         withContext(Dispatchers.Main) { com.music.spotui.di.SongPlayer.extensionAnsweredLate(picked.spotifyTrackId) }
                     }
+                    trackLate(picked.spotifyTrackId, waitJob)
                 } else app.myspoti.host.android.Logbook.log("audio: no extension had ${picked.title}: Spotify plays it")
                 return false
             }

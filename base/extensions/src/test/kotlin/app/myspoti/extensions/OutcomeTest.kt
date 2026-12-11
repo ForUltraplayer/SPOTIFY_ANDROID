@@ -135,4 +135,18 @@ class PlayAttemptTest {
         assertNull(r.latest("t1"))
         assertEquals(2, r.toJson(2).size)
     }
+
+    @Test fun latestAnyReturnsChronologicalNewestEvenAfterEarlierChosen() {
+        val r = PlayAttempts(capacity = 5)
+        val first = r.start("t1", "Song")
+        r.update(first) { it.copy(chosen = "ext1", open = PlayAttempt.Open(true, 15)) }
+        val second = r.start("t1", "Song")
+        r.update(second) { it.copy(chosen = null, fallback = "Spotify: no extension had it") }
+
+        assertEquals(first, r.latest("t1")!!.id)
+        assertEquals("ext1", r.latest("t1")!!.chosen)
+        assertEquals(second, r.latestAny("t1")!!.id)
+        assertNull(r.latestAny("t1")!!.chosen)
+        assertEquals("Spotify: no extension had it", r.latestAny("t1")!!.fallback)
+    }
 }

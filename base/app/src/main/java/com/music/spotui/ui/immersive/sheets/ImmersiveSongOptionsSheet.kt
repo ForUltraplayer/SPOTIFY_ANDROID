@@ -106,8 +106,30 @@ fun ImmersiveSongOptionsSheet(
         com.music.spotui.ui.screens.HangulSourceDialog(androidx.lifecycle.viewmodel.compose.viewModel()) { showHangulSource = false; onDismiss() }
         return
     }
-    if (showQuality) { com.music.spotui.ui.components.QualitySheet(onDismiss = { showQuality = false; onDismiss() }); return }
-    if (showDevices) { com.music.spotui.ui.components.DevicesSheet(onDismiss = { showDevices = false; onDismiss() }); return }
+    if (showQuality) {
+        com.music.spotui.ui.components.QualitySheet(
+            onNavigate = { route ->
+                showQuality = false
+                onDismiss()
+                com.music.spotui.ui.navigation.PlayerSheet.close()
+                navController.navigate(route)
+            },
+            onDismiss = { showQuality = false; onDismiss() },
+        )
+        return
+    }
+    if (showDevices) {
+        com.music.spotui.ui.components.DevicesSheet(
+            onNavigate = { route ->
+                showDevices = false
+                onDismiss()
+                com.music.spotui.ui.navigation.PlayerSheet.close()
+                navController.navigate(route)
+            },
+            onDismiss = { showDevices = false; onDismiss() },
+        )
+        return
+    }
     if (showNerd) { com.music.spotui.ui.components.StatsForNerdsSheet(onDismiss = { showNerd = false; onDismiss() }); return }
     if (showSources) { com.music.spotui.ui.components.LyricsSourceSheet(onDismiss = { showSources = false; onDismiss() }); return }
     if (showCredits) { CreditsSheet(song = song, onDismiss = { showCredits = false; onDismiss() }); return }

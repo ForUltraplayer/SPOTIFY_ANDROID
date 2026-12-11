@@ -1,11 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="why_note_picked">이번 실행 동안 플레이어에서 선택함</string>
-    <string name="why_note_goes_on">곡은 재생하던 곳에서 계속됩니다</string>
-    <string name="why_note_recent_miss">Spotify: 1분 안에 이 곡을 가진 확장이 없어 다시 묻지 않음</string>
-    <string name="why_note_no_source">Spotify: 물어볼 소스가 없음</string>
-    <string name="why_note_none_had">Spotify: 이 곡을 가진 확장이 없음</string>
-    <string name="why_note_refused">확장에 다시 물음: 음원 주소가 거부됨(만료되었거나 사라짐)</string>
-    <string name="why_note_set_aside">잠시 제외됨: %1$s</string>
+    <string name="why_note_goes_on">기존 소스에서 재생을 유지함</string>
+    <string name="why_note_recent_miss">Spotify: 최근 1분 내 곡을 찾은 확장이 없어 건너뜀</string>
+    <string name="why_note_no_source">Spotify: 조회할 소스가 없음</string>
+    <string name="why_note_none_had">Spotify: 곡을 제공하는 확장이 없음</string>
+    <string name="why_note_refused">확장 재조회: 스트림 요청이 거부됨(만료·차단)</string>
+    <string name="why_note_set_aside">일시적으로 제외됨: %1$s</string>
     <string name="why_note_inactive">비활성: %1$s</string>
+    <string name="why_note_not_needed">상위 소스가 먼저 연결되어 건너뜀</string>
+    <string name="why_note_no_isrc">Spotify: 아직 준비되지 않아 ISRC를 읽지 못함</string>
+    <string name="why_note_disabled">꺼짐</string>
+    <string name="why_note_disabled_detail">꺼짐: %1$s</string>
+    <string name="why_note_below_spotify">Spotify보다 우선순위가 낮아 건너뜀</string>
+    <string name="why_note_starting">확장이 아직 시작 중</string>
+    <string name="why_note_busy">이전 요청 처리 중: %1$s</string>
+    <string name="why_note_scan_cancelled">확장 확인 취소됨</string>
 </resources>

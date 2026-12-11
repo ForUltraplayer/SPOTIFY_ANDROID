@@ -138,6 +138,10 @@ class PlayAttempts(private val capacity: Int = 20, private val clock: () -> Long
     @Synchronized
     fun latest(trackId: String): PlayAttempt? = ring.lastOrNull { it.trackId == trackId && it.chosen != null } ?: ring.lastOrNull { it.trackId == trackId }
 
+    /** The most recent attempt for [trackId] in chronological order, regardless of whether a source was chosen. */
+    @Synchronized
+    fun latestAny(trackId: String): PlayAttempt? = ring.lastOrNull { it.trackId == trackId }
+
     /** The last [n] attempts, newest first. */
     @Synchronized
     fun last(n: Int = capacity): List<PlayAttempt> = ring.toList().asReversed().take(n.coerceAtLeast(0))

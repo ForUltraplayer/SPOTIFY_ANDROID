@@ -8,4 +8,12 @@
     <string name="why_note_refused">ρωτήθηκαν ξανά οι επεκτάσεις: η διεύθυνση απορρίφθηκε (έληξε ή καταργήθηκε)</string>
     <string name="why_note_set_aside">παραμερίστηκε προσωρινά: %1$s</string>
     <string name="why_note_inactive">ανενεργή: %1$s</string>
+    <string name="why_note_not_needed">δεν χρειάστηκε: απάντησε πρώτα άλλη πηγή</string>
+    <string name="why_note_no_isrc">Spotify: δεν υπάρχει ακόμη ISRC (το Spotify δεν είναι έτοιμο)</string>
+    <string name="why_note_disabled">ανενεργή</string>
+    <string name="why_note_disabled_detail">ανενεργή: %1$s</string>
+    <string name="why_note_below_spotify">σε σειρά κάτω από το Spotify</string>
+    <string name="why_note_starting">ακόμη ξεκινά</string>
+    <string name="why_note_busy">απασχολημένη: %1$s</string>
+    <string name="why_note_scan_cancelled">η χειροκίνητη σάρωση ακυρώθηκε</string>
 </resources>

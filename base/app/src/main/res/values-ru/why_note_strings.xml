@@ -8,4 +8,12 @@
     <string name="why_note_refused">расширения опрошены снова: адрес отклонён (истёк или удалён)</string>
     <string name="why_note_set_aside">временно отложен: %1$s</string>
     <string name="why_note_inactive">неактивен: %1$s</string>
+    <string name="why_note_not_needed">не потребовалось: другой источник ответил раньше</string>
+    <string name="why_note_no_isrc">Spotify: ISRC ещё нет (Spotify не готов)</string>
+    <string name="why_note_disabled">выключено</string>
+    <string name="why_note_disabled_detail">выключено: %1$s</string>
+    <string name="why_note_below_spotify">ниже Spotify по порядку</string>
+    <string name="why_note_starting">ещё запускается</string>
+    <string name="why_note_busy">занято: %1$s</string>
+    <string name="why_note_scan_cancelled">ручной поиск отменён</string>
 </resources>

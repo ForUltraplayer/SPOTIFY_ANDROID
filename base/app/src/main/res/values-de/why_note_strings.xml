@@ -8,4 +8,12 @@
     <string name="why_note_refused">Erweiterungen erneut gefragt: Die Adresse wurde abgelehnt (abgelaufen oder entfernt)</string>
     <string name="why_note_set_aside">vorübergehend ausgesetzt: %1$s</string>
     <string name="why_note_inactive">inaktiv: %1$s</string>
+    <string name="why_note_not_needed">nicht nötig: eine höhere Quelle hat zuerst geantwortet</string>
+    <string name="why_note_no_isrc">Spotify: noch keine ISRC (Spotify nicht bereit)</string>
+    <string name="why_note_disabled">ausgeschaltet</string>
+    <string name="why_note_disabled_detail">ausgeschaltet: %1$s</string>
+    <string name="why_note_below_spotify">in der Reihenfolge unter Spotify</string>
+    <string name="why_note_starting">wird noch gestartet</string>
+    <string name="why_note_busy">beschäftigt: %1$s</string>
+    <string name="why_note_scan_cancelled">manuelle Suche abgebrochen</string>
 </resources>

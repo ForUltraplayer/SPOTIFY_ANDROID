@@ -134,7 +134,13 @@ fun PlayerScreen(navController: NavController) {
     // Immersive view (official app: a tap on the artwork): artwork full-bleed, no top bar,
     // no title / controls block, only one compact strip. A second tap leaves it.
     var immersive by remember { mutableStateOf(false) }
-    if (showDevices) com.music.spotui.ui.components.DevicesSheet { showDevices = false }
+    if (showDevices) com.music.spotui.ui.components.DevicesSheet(
+        onNavigate = { route ->
+            com.music.spotui.ui.navigation.PlayerSheet.close()
+            navController.navigate(route)
+        },
+        onDismiss = { showDevices = false },
+    )
     if (showQueue) com.music.spotui.ui.components.QueueSheet(
         // B26: the list's own name (the page's label is blank for some lists), not the album's.
         contextName = playerContextName(playerViewModel),
@@ -663,6 +669,10 @@ fun PlayerScreen(navController: NavController) {
                     coverUri = songCoverUri,
                     onDevices = { showDevices = true },
                     onQueue = { showQueue = true },
+                    onNavigate = { route ->
+                        com.music.spotui.ui.navigation.PlayerSheet.close()
+                        navController.navigate(route)
+                    },
                 )
                 // Buttons from extensions (player.buttons), under the player's own controls.
                 val extTrack = androidx.compose.runtime.remember(songTitle, songSinger) { com.music.spotui.extensions.Extensions.currentTrack() }
@@ -1376,6 +1386,7 @@ fun PlayerConnectRow(
     coverUri: String,
     onDevices: () -> Unit,
     onQueue: () -> Unit,
+    onNavigate: ((String) -> Unit)? = null,
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1412,7 +1423,10 @@ fun PlayerConnectRow(
                 val source = com.music.spotui.ui.components.playingSourceLabel()
                 var quality by remember { mutableStateOf(false) }
                 var nerd by remember { mutableStateOf(false) }
-                if (quality) com.music.spotui.ui.components.QualitySheet { quality = false }
+                if (quality) com.music.spotui.ui.components.QualitySheet(
+                    onNavigate = onNavigate,
+                    onDismiss = { quality = false },
+                )
                 if (nerd) com.music.spotui.ui.components.StatsForNerdsSheet { nerd = false }
                 if (source.isNotBlank() && com.music.spotui.data.preferences.PlayerSourceLinePref.shown) Text(
                     text = source,

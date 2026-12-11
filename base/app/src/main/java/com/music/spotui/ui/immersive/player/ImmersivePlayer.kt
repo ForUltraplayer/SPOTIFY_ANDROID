@@ -511,8 +511,14 @@ fun ImmersivePlayer(
         }
     }
 
-    if (showDevices) DevicesSheet { showDevices = false }
-    if (showQuality) com.music.spotui.ui.components.QualitySheet { showQuality = false }
+    val navigateRoute: ((String) -> Unit)? = navController?.let { nav ->
+        { route ->
+            PlayerSheet.close()
+            nav.navigate(route)
+        }
+    }
+    if (showDevices) DevicesSheet(onNavigate = navigateRoute) { showDevices = false }
+    if (showQuality) com.music.spotui.ui.components.QualitySheet(onNavigate = navigateRoute) { showQuality = false }
     if (showNerd) com.music.spotui.ui.components.StatsForNerdsSheet { showNerd = false }
     val song = state.song
     if (showMenu && song != null && navController != null) {

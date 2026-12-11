@@ -8,4 +8,12 @@
     <string name="why_note_refused">estensioni interrogate di nuovo: il suo indirizzo è stato rifiutato (scaduto o rimosso)</string>
     <string name="why_note_set_aside">messa da parte: %1$s</string>
     <string name="why_note_inactive">inattiva: %1$s</string>
+    <string name="why_note_not_needed">non necessaria: un\'altra fonte ha risposto prima</string>
+    <string name="why_note_no_isrc">Spotify: nessun ISRC ancora (Spotify non è pronto)</string>
+    <string name="why_note_disabled">disattivata</string>
+    <string name="why_note_disabled_detail">disattivata: %1$s</string>
+    <string name="why_note_below_spotify">ordinata sotto Spotify</string>
+    <string name="why_note_starting">ancora in avvio</string>
+    <string name="why_note_busy">occupata: %1$s</string>
+    <string name="why_note_scan_cancelled">ricerca manuale annullata</string>
 </resources>

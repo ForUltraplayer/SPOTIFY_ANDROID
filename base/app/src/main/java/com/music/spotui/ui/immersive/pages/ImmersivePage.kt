@@ -183,7 +183,14 @@ internal fun ImmersiveGroupRow(
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    val tint = if (destructive) Immersive.Destructive else Immersive.Text
+    val tint = when {
+        !enabled -> Immersive.TextTertiary
+        destructive -> Immersive.Destructive
+        else -> Immersive.Text
+    }
+    val effectiveDetailColor = if (enabled) detailColor else Immersive.TextTertiary
+    val iconTint = if (enabled) Immersive.Accent else Immersive.TextTertiary
+    val valueColor = if (enabled) Immersive.TextSecondary else Immersive.TextTertiary
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
@@ -193,13 +200,13 @@ internal fun ImmersiveGroupRow(
             .padding(horizontal = GroupSeparatorInset, vertical = 10.dp),
     ) {
         if (icon != null) {
-            Icon(icon, null, tint = Immersive.Accent, modifier = Modifier.size(22.dp))
+            Icon(icon, null, tint = iconTint, modifier = Modifier.size(22.dp))
             Spacer(Modifier.width(12.dp))
         }
         Column(Modifier.weight(1f)) {
             Text(title, style = Immersive.Body.copy(color = tint), maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (!detail.isNullOrBlank()) {
-                Text(detail, style = Immersive.Caption.copy(color = detailColor), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(detail, style = Immersive.Caption.copy(color = effectiveDetailColor), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
         }
         if (trailing != null) {
@@ -208,7 +215,7 @@ internal fun ImmersiveGroupRow(
         } else {
             if (value != null) {
                 Spacer(Modifier.width(10.dp))
-                Text(value, style = Immersive.Body.copy(color = Immersive.TextSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Text(value, style = Immersive.Body.copy(color = valueColor), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.widthIn(max = 160.dp))
             }
             if (chevron) {
@@ -269,16 +276,22 @@ internal fun ImmersiveChoiceRow(
     selected: Boolean,
     onClick: () -> Unit,
     detail: String? = null,
+    enabled: Boolean = true,
 ) {
     val reduce = rememberReduceMotion()
     val color by animateColorAsState(
-        if (selected) Immersive.Accent else Color.Transparent,
+        when {
+            !selected -> Color.Transparent
+            enabled -> Immersive.Accent
+            else -> Immersive.TextTertiary
+        },
         animationSpec = if (reduce) snap() else com.music.spotui.ui.immersive.motion.ImmersiveMotion.placementSpring(),
         label = "choice check",
     )
     ImmersiveGroupRow(
         title = title,
         detail = detail,
+        enabled = enabled,
         onClick = onClick,
         trailing = { Icon(Icons.Rounded.Check, null, tint = color, modifier = Modifier.size(22.dp)) },
     )

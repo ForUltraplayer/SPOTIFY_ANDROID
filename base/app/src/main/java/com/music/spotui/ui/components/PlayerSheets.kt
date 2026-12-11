@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import com.music.spotui.ui.navigation.isImmersive
 import androidx.compose.foundation.layout.padding
@@ -43,6 +44,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Computer
@@ -67,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +84,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -196,7 +200,7 @@ private fun deviceIcon(type: String): ImageVector = when (type.uppercase()) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DevicesSheet(onDismiss: () -> Unit) {
+fun DevicesSheet(onNavigate: ((String) -> Unit)? = null, onDismiss: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var devices by remember { mutableStateOf<List<SongPlayer.ConnectDevice>?>(null) }
     var quality by remember { mutableStateOf(false) }
@@ -204,7 +208,19 @@ fun DevicesSheet(onDismiss: () -> Unit) {
     val remote = SongPlayer.activeDevice.value
     val route = rememberAudioRoute()
     val headphones = remote == null && route.kind != AudioRoute.Kind.SPEAKER
-    if (quality) QualitySheet(onDismiss = { quality = false })
+    if (quality) QualitySheet(
+        onNavigate = { routeTarget ->
+            quality = false
+            onDismiss()
+            if (onNavigate != null) {
+                onNavigate(routeTarget)
+            } else {
+                com.music.spotui.ui.navigation.PlayerSheet.close()
+                DownloadAsk.openRoute.tryEmit(routeTarget)
+            }
+        },
+        onDismiss = { quality = false },
+    )
     com.music.spotui.ui.components.LookSheet(onDismissRequest = onDismiss, containerColor = SheetColor) {
         Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp)) {
             Text(
@@ -321,7 +337,18 @@ internal fun streamingLabel(q: com.music.spotui.data.preferences.StreamingQualit
 /** The sound quality page: what plays now (codec and bitrate, the downloaded file, or what an extension announced), and the setting. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun QualitySheet(onDismiss: () -> Unit) {
+fun QualitySheet(onNavigate: ((String) -> Unit)? = null, onDismiss: () -> Unit) {
+    DisposableEffect(Unit) {
+        SongPlayer.enterScanUi()
+        onDispose { SongPlayer.leaveScanUi() }
+    }
+    val immersive = isImmersive()
+    val accent = if (immersive) com.music.spotui.ui.immersive.Immersive.Accent else Green
+    val titleColor = if (immersive) com.music.spotui.ui.immersive.Immersive.Text else AppText
+    val navigateTo: (String) -> Unit = onNavigate ?: { route ->
+        com.music.spotui.ui.navigation.PlayerSheet.close()
+        DownloadAsk.openRoute.tryEmit(route)
+    }
     val local = com.music.spotui.di.LocalPlayer.active.value
     // Read again when another source plays the song (picked below, see SourcePicker).
     val answers = com.music.spotui.extensions.ExtensionAudio.answers.intValue
@@ -339,9 +366,9 @@ fun QualitySheet(onDismiss: () -> Unit) {
             if (bitrate <= 0) "" else "${codecName(mime)} · ${bitrate / 1000} kbit/s"
         }
     }
-    com.music.spotui.ui.components.LookSheet(onDismissRequest = onDismiss, containerColor = SheetColor) {
+    com.music.spotui.ui.components.LookSheet(onDismissRequest = onDismiss, containerColor = if (immersive) com.music.spotui.ui.immersive.Immersive.Raised else SheetColor) {
         Column(Modifier.fillMaxWidth().verticalScroll(androidx.compose.foundation.rememberScrollState()).navigationBarsPadding().padding(bottom = 16.dp)) {
-            Text(stringResource(R.string.quality_sheet_title), color = AppText, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+            Text(stringResource(R.string.quality_sheet_title), color = titleColor, fontSize = 20.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
             val text = now
             Text(
@@ -350,22 +377,264 @@ fun QualitySheet(onDismiss: () -> Unit) {
                     text.isBlank() -> stringResource(R.string.quality_now_unknown)
                     else -> stringResource(R.string.quality_now, text)
                 },
-                color = Green, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                color = accent, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
             )
-            // A song an extension gives: the sources asked for it, and why this one plays.
-            val extId = if (local) com.music.spotui.di.LocalPlayer.current()?.uri
-                ?.takeIf { it.scheme == com.music.spotui.extensions.ExtensionAudio.SCHEME }?.lastPathSegment else null
+            // Audio-source extensions installed: always expose "Why this source?" (including on Spotify fallback)
+            // with an unconnected reason summary and a one-tap manual rescan action.
+            val registry by com.music.spotui.extensions.Extensions.registry.collectAsState()
+            val sessionSource by com.music.spotui.extensions.Extensions.sessionSource.collectAsState()
+            val attemptTick by com.music.spotui.extensions.Extensions.attemptTick.collectAsState()
+            val scanState by SongPlayer.scanState.collectAsState()
+            val sourceBusy by SongPlayer.sourceBusy.collectAsState()
+            val blockReason = rememberScanBlockReason()
+            val uri = SongPlayer.nowPlaying.value.uri
+            val hasAudioExt = remember(registry) { com.music.spotui.extensions.Extensions.hasInstalledAudioSource() }
+            val trackId = remember(local, uri, answers) {
+                val cur = if (local) com.music.spotui.di.LocalPlayer.current() else null
+                scannableTrackIdForQuality(
+                    local = local,
+                    localSpeech = cur?.speech == true,
+                    localScheme = cur?.uri?.scheme,
+                    localLastSegment = cur?.uri?.lastPathSegment,
+                    nowPlayingUri = uri,
+                    isDownloaded = com.music.spotui.data.offline.OfflineStore::isDownloaded,
+                )
+            }
             var why by remember { androidx.compose.runtime.mutableStateOf(false) }
-            if (extId != null) {
-                Text(stringResource(R.string.why_source_title), color = AppText, fontSize = 15.sp,
-                    modifier = Modifier.fillMaxWidth().clickable { why = true }.padding(horizontal = 20.dp, vertical = 12.dp))
-                if (why) WhySourceSheet(extId, detectedLabel(com.music.spotui.di.LocalPlayer.audioFormat())) { why = false }
+            val latestAttempt = remember(trackId, attemptTick) {
+                trackId?.let { com.music.spotui.extensions.Extensions.attempts.latestAny(it) }
+            }
+            val excluded = remember(registry, sessionSource) {
+                com.music.spotui.extensions.Extensions.excludedAudioScanItems()
+            }
+            val nameOf = remember(registry) { { id: String -> registry.find(id)?.name ?: id } }
+            QualityExtensionScanSection(
+                trackId = trackId,
+                hasAudioExt = hasAudioExt,
+                local = local,
+                scanState = scanState,
+                sourceBusy = sourceBusy,
+                blockReason = blockReason,
+                latestAttempt = latestAttempt,
+                excluded = excluded,
+                nameOf = nameOf,
+                immersive = immersive,
+                accentColor = accent,
+                onOpenWhy = { why = true },
+                onRescan = SongPlayer::scanAudioSources,
+                onCancel = { SongPlayer.cancelAudioScan() },
+            )
+            if (why && trackId != null && hasAudioExt) {
+                WhySourceSheet(
+                    trackId = trackId,
+                    detected = if (local) detectedLabel(com.music.spotui.di.LocalPlayer.audioFormat()) else null,
+                    onAction = { action ->
+                        when (action) {
+                            is ScanQuickAction.OpenExtension -> {
+                                why = false
+                                onDismiss()
+                                navigateTo(com.music.spotui.ui.screens.installedRoute(action.extensionId))
+                            }
+                            ScanQuickAction.OpenExtensions -> {
+                                why = false
+                                onDismiss()
+                                navigateTo(com.music.spotui.ui.navigation.Routes.Extensions.route)
+                            }
+                            ScanQuickAction.OpenSourceOrder -> {
+                                why = false
+                                onDismiss()
+                                navigateTo(com.music.spotui.ui.navigation.Routes.Settings.route)
+                            }
+                            ScanQuickAction.DisableDataSaver -> com.music.spotui.data.DataSaver.set(false)
+                        }
+                    },
+                    onDismiss = { why = false },
+                )
             }
             // Another audio source for this song and the next ones, until the app restarts.
             SourcePicker(Modifier.padding(top = 12.dp))
             // The level of the network in use now (Wi-Fi and mobile data each keep their own).
             if (!local) StreamingQualityPicker(Modifier.padding(top = 12.dp), cellular = com.music.spotui.data.DataSaver.metered,
                 title = if (com.music.spotui.data.DataSaver.metered) R.string.quality_streaming_cell_title else R.string.quality_streaming_wifi_title)
+        }
+    }
+}
+
+internal fun scannableTrackIdForQuality(
+    local: Boolean,
+    localSpeech: Boolean,
+    localScheme: String?,
+    localLastSegment: String?,
+    nowPlayingUri: String,
+    isDownloaded: (String) -> Boolean,
+): String? = if (local) {
+    if (!localSpeech && localScheme == com.music.spotui.extensions.ExtensionAudio.SCHEME) {
+        localLastSegment?.takeIf { it.isNotBlank() }
+    } else {
+        null
+    }
+} else {
+    nowPlayingUri.removePrefix("spotify:track:").takeIf {
+        nowPlayingUri.startsWith("spotify:track:") && it.isNotBlank() && !isDownloaded(it)
+    }
+}
+
+@Composable
+internal fun QualityExtensionScanSection(
+    trackId: String?,
+    hasAudioExt: Boolean,
+    local: Boolean,
+    scanState: com.music.spotui.extensions.ExtensionScanState,
+    sourceBusy: SongPlayer.SourceOp?,
+    blockReason: com.music.spotui.extensions.UnconnectedReason?,
+    latestAttempt: app.myspoti.extensions.PlayAttempt?,
+    excluded: List<com.music.spotui.extensions.ExtensionScanItem> = emptyList(),
+    nameOf: (String) -> String = { it },
+    immersive: Boolean = isImmersive(),
+    accentColor: Color = if (immersive) com.music.spotui.ui.immersive.Immersive.Accent else Green,
+    onOpenWhy: () -> Unit,
+    onRescan: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    if (trackId == null || !hasAudioExt) return
+    val activeScan = (scanState as? com.music.spotui.extensions.ExtensionScanState.Scanning)?.takeIf { it.trackId == trackId }
+    val switchingScan = (scanState as? com.music.spotui.extensions.ExtensionScanState.Switching)?.takeIf { it.trackId == trackId }
+    val inFlight = activeScan != null || switchingScan != null
+    val rawDoneScan = (scanState as? com.music.spotui.extensions.ExtensionScanState.Done)?.takeIf { it.trackId == trackId }
+    val doneScan = remember(rawDoneScan, latestAttempt, blockReason) {
+        com.music.spotui.extensions.ExtensionScan.effectiveDoneScan(rawDoneScan, latestAttempt, blockReason)
+    }
+    val summaryReason = remember(local, blockReason, doneScan, latestAttempt, excluded) {
+        if (local) {
+            null
+        } else {
+            blockReason
+                ?: doneScan?.summaryReason
+                ?: latestAttempt?.let { a ->
+                    com.music.spotui.extensions.ExtensionScan.summaryOf(
+                        attempt = a,
+                        nameOf = nameOf,
+                        extraItems = excluded,
+                    )
+                }
+        }
+    }
+    val titleColor = if (immersive) com.music.spotui.ui.immersive.Immersive.Text else AppText
+    val mutedColor = if (immersive) com.music.spotui.ui.immersive.Immersive.TextSecondary else AppMuted
+    val disabledColor = if (immersive) com.music.spotui.ui.immersive.Immersive.TextTertiary else AppMuted
+    val chevronColor = if (immersive) com.music.spotui.ui.immersive.Immersive.TextTertiary else AppMuted
+    val containerModifier = if (immersive) {
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .clip(com.music.spotui.ui.immersive.Immersive.Card)
+            .background(com.music.spotui.ui.immersive.Immersive.Raised.copy(alpha = 0.92f))
+            .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = containerModifier.testTag("quality_scan_section"),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("quality_why_row")
+                .clickable(onClick = onOpenWhy)
+                .padding(vertical = 6.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    stringResource(R.string.why_source_title),
+                    color = titleColor,
+                    fontSize = 15.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                when {
+                    activeScan != null -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            color = accentColor,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp).testTag("quality_scan_spinner"),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (activeScan.total > 0) stringResource(R.string.ext_scan_progress, activeScan.done, activeScan.total)
+                            else stringResource(R.string.ext_scan_progress_preparing),
+                            color = mutedColor,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    switchingScan != null -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            color = accentColor,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp).testTag("quality_scan_spinner"),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            stringResource(R.string.ext_scan_switching, switchingScan.extensionName),
+                            color = mutedColor,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    !local && summaryReason != null -> Text(
+                        stringResource(R.string.ext_scan_unconnected_prefix, summaryReasonText(summaryReason)),
+                        color = mutedColor,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = chevronColor,
+                modifier = Modifier.size(20.dp).testTag("quality_why_chevron"),
+            )
+        }
+        if (inFlight) {
+            androidx.compose.material3.TextButton(onClick = onCancel) {
+                Text(
+                    stringResource(R.string.extensions_cancel),
+                    color = accentColor,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        } else {
+            val enabled = sourceBusy == null
+            androidx.compose.material3.TextButton(onClick = onRescan, enabled = enabled) {
+                Text(
+                    stringResource(R.string.ext_scan_search_again),
+                    color = if (enabled) accentColor else disabledColor,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }
