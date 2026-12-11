@@ -2,6 +2,13 @@
 
 Each release on GitHub shows its section below. The app shows it too when it offers the update. Every detail: [docs/CHANGELOG-full.md](docs/CHANGELOG-full.md).
 
+## 2.4.1-hangul.5
+
+- Manual extension audio scan and unconnected-reason sheet: check audio-source extensions in one pass from the player, see why an extension did not connect across 24 classified reasons, and act right away with shortcut buttons (Extension settings, Change order, Turn off Data Saver)
+- Source sheet polish: pinned top header, collapsible Detailed diagnostics section, and aligned Immersive theme styling and disabled-state dimming across the player sheets and source picker
+- More reliable source switching: improved Switching wait settlement, stream cache handling, and fresh re-querying after HTTP stream refusals
+- Localized strings added across all 12 shipped languages, along with dependency updates (Compose BOM 2026.09.00 and ZXing 3.5.4)
+
 ## 2.4.1-hangul.4
 
 - Hangul readings are found for more songs: readings written with the long-vowel mark (ー) are no longer dropped (MAGIC by Ado failed even with its address set), "Title(Artist)" pages are tried first so a common title such as MAGIC no longer ends on an unrelated page, and a title with a bracketed suffix such as "(セカイver.)" also tries the plain title

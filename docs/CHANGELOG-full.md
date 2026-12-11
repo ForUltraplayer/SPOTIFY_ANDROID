@@ -2,6 +2,14 @@
 
 Every change, release by release. The short version is in [CHANGELOG.md](../CHANGELOG.md), which the app and the GitHub releases show.
 
+## 2.4.1-hangul.5
+
+- **Manual extension audio scan and unconnected-reason sheet**: manual batch scanning across audio-source extensions (`ExtensionScan`, `Extensions`, `ExtensionAudio`) with 24 classified unconnected reasons and live status updates in the expanded "Why this source?" sheet (`WhySourceSheet`).
+- **Actionable shortcuts and sheet layout**: direct shortcut buttons from unconnected reasons (**Extension settings**, **Change order**, **Turn off Data Saver**), a pinned top header while scrolling, and a collapsible **Detailed diagnostics** section.
+- **Immersive theme and disabled-state alignment**: unified Immersive styling and disabled-state dimming while scanning or switching across `WhySourceSheet`, `PlayerSheets`, `SourcePicker`, `SongOptionsSheet`, `PlayerScreen`, and Immersive player views.
+- **Switching settlement, cache, and HTTP refusal re-query**: improved `Switching` wait settlement and concurrency gating in `SongPlayer` and `LocalPlayer`, stream cache invalidation/handling (`ExtStreamCache`), and re-query recovery when an audio stream address is refused over HTTP.
+- **Translations and dependencies**: complete localized scan, reason, shortcut, and diagnostic strings across all 12 shipped languages (`en`, `ko`, `ja`, `de`, `el`, `es`, `fr`, `it`, `pl`, `pt`, `ru`, `zh`); includes prior dependency updates to `androidx.compose:compose-bom` `2026.09.00` and `com.google.zxing:core` `3.5.4`.
+
 ## 2.4.0
 
 - **AutoMix**: two decks, a whole-song analysis, and plan-based transitions on by default for the beat blend style, with a switch in Settings (see `docs/automix/`). The largest speed change of a locked mix is 9.5 %. The mixes' EQ is applied, the player's page is kept on a cold start, and the analyses wait for it.
