@@ -61,6 +61,8 @@ class Api(private val runner: Runner, private val token: String, private val app
         /** A GitHub repository, `owner/name`: the store's download counts exist there only. */
         private val GITHUB_SLUG = Regex("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
         private val EXTENSION_PATH = Regex("^/v1/extensions/([A-Za-z0-9._-]{1,200})/(enabled|settings|remove|update)$")
+        private val SCAN_PATH = Regex("^/v1/audio/scan/([A-Za-z0-9_-]{1,64})$")
+        private val SCAN_CANCEL_PATH = Regex("^/v1/audio/scan/([A-Za-z0-9_-]{1,64})/cancel$")
     }
 
     private class Failure(val status: Int, val key: String, val detail: String? = null, val extra: Map<String, JsonElement> = emptyMap()) : Exception(key)
@@ -145,6 +147,16 @@ class Api(private val runner: Runner, private val token: String, private val app
                 else -> update(id)
             }
         }
+        SCAN_CANCEL_PATH.matchEntire(path)?.let { m ->
+            post()
+            val snap = runner.cancelScan(m.groupValues[1]) ?: throw Failure(404, "unknown-scan")
+            return scanJson(snap)
+        }
+        SCAN_PATH.matchEntire(path)?.let { m ->
+            get()
+            val snap = runner.scanStatus(m.groupValues[1]) ?: throw Failure(404, "unknown-scan")
+            return scanJson(snap)
+        }
         return when (path) {
             "/v1/health" -> { get(); buildJsonObject { put("protocol", PROTOCOL); put("version", runner.engineVersion); put("appVersion", appVersion); put("ready", runner.ready) } }
             "/v1/extensions" -> { get(); buildJsonObject { put("extensions", JsonArray(runner.registry.extensions.map(::extension))) } }
@@ -171,14 +183,15 @@ class Api(private val runner: Runner, private val token: String, private val app
                 } else get()
                 session()
             }
-            "/v1/audio" -> { post(); audio(runner.resolve(track(body), accept(body), ahead = bool(body, "ahead") == true)) }
+            "/v1/audio" -> { post(); audio(runner.resolve(track(body), accept(body), ahead = bool(body, "ahead") == true, refresh = bool(body, "refresh") == true)) }
             "/v1/audio/pick" -> { post(); pick(body) }
             "/v1/audio/again" -> { post(); audio(runner.resolve(track(body), accept(body), again = true, refresh = bool(body, "refresh") == true)) }
+            "/v1/audio/scan" -> { post(); scanJson(runner.startScan(track(body), accept(body))) }
             "/v1/attempts/note" -> { post(); note(body) }
             "/v1/attempts/latest" -> {
                 get()
                 val id = param(query, "track")?.takeIf { TRACK_ID.matches(it) } ?: throw Failure(400, "bad-request", "track")
-                buildJsonObject { put("attempt", runner.attempts.latest(id)?.toJson() ?: JsonNull) }
+                buildJsonObject { put("attempt", runner.attempts.latestAny(id)?.toJson() ?: JsonNull) }
             }
             else -> throw Failure(404, "not-found")
         }
@@ -439,10 +452,10 @@ class Api(private val runner: Runner, private val token: String, private val app
         return audio(runner.audioFrom(source, t, accept(body)))
     }
 
-    private fun audio(r: Runner.AudioResult): JsonObject = buildJsonObject {
+    private fun audio(r: Runner.AudioResult, attemptOverride: PlayAttempt? = null): JsonObject = buildJsonObject {
         val s = r.stream
         put("found", s != null)
-        put("attempt", runner.attempts.last().firstOrNull { it.id == r.attempt }?.toJson() ?: JsonNull)
+        put("attempt", (attemptOverride ?: runner.attempts.find(r.attempt))?.toJson() ?: JsonNull)
         if (s == null) { put("reason", r.reason ?: "not-found"); return@buildJsonObject }
         put("extension", s.providerId)
         put("name", s.providerId?.let { runner.registry.find(it)?.name })
@@ -460,8 +473,38 @@ class Api(private val runner: Runner, private val token: String, private val app
         })
     }
 
+    private fun scanJson(s: ScanSnapshot): JsonObject = buildJsonObject {
+        put("scanId", s.scanId)
+        put("trackId", s.trackId)
+        put("status", s.status.key)
+        put("total", s.total)
+        put("completed", s.completed)
+        put("items", JsonArray(s.items.map { item ->
+            buildJsonObject {
+                put("id", item.id)
+                put("name", item.name)
+                put("state", item.state)
+                put("outcome", item.outcome?.let(::JsonPrimitive) ?: JsonNull)
+                put("detail", item.detail?.let(::JsonPrimitive) ?: JsonNull)
+                put("ms", item.ms)
+                put("format", item.format?.let(::JsonPrimitive) ?: JsonNull)
+                put("chosen", item.chosen)
+            }
+        }))
+        val audioResult = if (s.status == ScanStatus.DONE && s.found) s.audioResult?.takeIf { it.stream != null } else null
+        put("found", audioResult != null)
+        put("audio", if (audioResult != null) audio(audioResult, attemptOverride = s.attempt) else JsonNull)
+        put("attempt", if (s.status == ScanStatus.DONE) s.attempt?.toJson() ?: JsonNull else JsonNull)
+        put("reason", s.reason?.let(::JsonPrimitive) ?: JsonNull)
+        put("error", s.error?.let(::JsonPrimitive) ?: JsonNull)
+    }
+
     private fun note(body: JsonObject?): JsonObject {
         val trackId = text(body, "trackId")?.takeIf { TRACK_ID.matches(it) } ?: throw Failure(400, "bad-request", "trackId")
+        val attemptId = body?.get("attemptId")?.takeIf { it !is JsonNull }?.let { el ->
+            (el as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull?.takeIf { it > 0 }
+                ?: throw Failure(400, "bad-request", "attemptId: a positive integer")
+        }
         val open = (body?.get("open") as? JsonObject)?.let { o ->
             PlayAttempt.Open(
                 ok = (o["ok"] as? JsonPrimitive)?.booleanOrNull ?: false,
@@ -474,10 +517,15 @@ class Api(private val runner: Runner, private val token: String, private val app
         val detected = text(body, "detected")?.take(120)
         val fallback = text(body, "fallback")?.take(200)
         val error = text(body, "error")?.take(300)
-        runner.noteAttempt(trackId) { a ->
+        runner.noteAttempt(trackId, attemptId) { a ->
             a.copy(open = open ?: a.open, detected = detected ?: a.detected, fallback = fallback ?: a.fallback, error = error ?: a.error)
         }
-        return buildJsonObject { put("attempt", runner.attempts.latest(trackId)?.toJson() ?: JsonNull) }
+        val updated = if (attemptId != null) {
+            runner.attempts.find(attemptId)?.takeIf { it.trackId == trackId }
+        } else {
+            runner.attempts.latestAny(trackId)
+        }
+        return buildJsonObject { put("attempt", updated?.toJson() ?: JsonNull) }
     }
 
     // ── What the screens read of an extension ──

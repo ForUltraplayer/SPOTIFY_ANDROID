@@ -5,11 +5,15 @@ package app.myspoti.extensions.pc
 import app.myspoti.extensions.Discovery
 import app.myspoti.extensions.ExtensionPackage
 import app.myspoti.extensions.GitHub
+import app.myspoti.extensions.HttpRequest as ExtHttpRequest
+import app.myspoti.extensions.HttpResponse as ExtHttpResponse
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -18,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -30,6 +35,11 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class ApiTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -40,6 +50,7 @@ class ApiTest {
      * a 404, and nothing leaves the machine. A Refresh's throwaway `t=` query is ignored, as a CDN would.
      */
     private val served = ConcurrentHashMap<String, ByteArray>()
+    private val sendHandler = AtomicReference<(ExtHttpRequest, String) -> ExtHttpResponse>({ _, _ -> throw IllegalStateException("no network in tests") })
     private val fetcher = Fetcher { url, _, _, _ ->
         val at = url.replace(Regex("[?&]t=\\d+$"), "")
         served[at]?.let { Fetched(200, it, null, url) } ?: Fetched(404, null, null, url)
@@ -68,7 +79,7 @@ class ApiTest {
     }
 
     private fun open() {
-        runner = Runner(data, "2.3.0", fetcher, send = { _, _ -> throw IllegalStateException("no network in tests") }, autoUpdate = false, authCommand = authCommand)
+        runner = Runner(data, "2.3.0", fetcher, send = { r, ua -> sendHandler.get().invoke(r, ua) }, autoUpdate = false, authCommand = authCommand)
         runner.init()
         api = Api(runner, token, "0.7.11")
         port = api.start(0)
@@ -107,6 +118,50 @@ class ApiTest {
     private fun audio(id: String, extra: String = "") = ok("POST", "/v1/audio", """{"track":${track(id)}$extra}""")
     private fun asked(r: JsonObject) = r["attempt"]!!.jsonObject["asked"]!!.jsonArray.map { it.jsonObject }
     private fun order(vararg ids: String) = ok("POST", "/v1/order", """{"order":[${ids.joinToString { "\"$it\"" }}]}""")
+
+    /** Packs an inline synthetic extension [id] with [manifest] and [script] and installs it via the API. */
+    private fun installInline(id: String, name: String, script: String, hosts: List<String> = listOf("api.example.test")): String {
+        val dir = tmp.newFolder("inline-$id-${System.nanoTime()}")
+        val actions = buildString {
+            append("""{"name":"audio.source","why":"Test audio"}""")
+            if (hosts.isNotEmpty()) {
+                append(""",""")
+                append("""{"name":"network","why":"Test HTTP","hosts":[${hosts.joinToString { "\"$it\"" }}]}""")
+            }
+        }
+        File(dir, "manifest.json").writeText(
+            """{"id":"$id","name":"$name","version":"1.0.0","versionCode":1,"author":"test","description":"Inline test","actions":[$actions]}""",
+        )
+        File(dir, "main.js").writeText(script)
+        val zip = ExtensionPackage.pack(dir)
+        val url = "https://example.test/inline/$id.zip"
+        served[url] = zip
+        val preview = ok("POST", "/v1/install/preview", """{"url":"$url"}""")
+        val granted = preview["asks"]!!.jsonArray.map { it.jsonObject["key"]!! }
+        val done = ok("POST", "/v1/install/confirm", JsonObject(mapOf("pending" to preview["pending"]!!, "granted" to JsonArray(granted))).toString())
+        return done["extension"]!!.jsonObject.str("id")
+    }
+
+    /** Polls `GET /v1/audio/scan/{scanId}` until status leaves `"running"` (up to [timeoutMs]). */
+    private fun awaitScan(scanId: String, timeoutMs: Long = 10_000): JsonObject {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            val snap = ok("GET", "/v1/audio/scan/$scanId")
+            if (snap.str("status") != "running") return snap
+            Thread.sleep(25)
+        }
+        throw AssertionError("scan $scanId did not settle within $timeoutMs ms")
+    }
+
+    /** Waits until [condition] holds (up to [timeoutMs]). */
+    private fun waitUntil(timeoutMs: Long = 5_000, condition: () -> Boolean) {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            if (condition()) return
+            Thread.sleep(25)
+        }
+        throw AssertionError("condition not met within $timeoutMs ms")
+    }
 
     @Test fun aRequestWithoutTheExactTokenIsRefused() {
         assertEquals(401, call("GET", "/v1/health", key = null).first)
@@ -259,7 +314,10 @@ class ApiTest {
         val r = audio("track0000000000000000c")
         assertFalse(r["found"]!!.jsonPrimitive.content.toBoolean())
         assertEquals("not-found", r.str("reason"))
-        assertEquals(listOf(none), asked(r).map { it.str("extension") })
+        assertEquals(listOf(none, flac), asked(r).map { it.str("extension") })
+        assertEquals("not-found", asked(r)[0].str("outcome"))
+        assertEquals("skipped", asked(r)[1].str("outcome"))
+        assertEquals("below Spotify", asked(r)[1].str("skippedReason"))
         assertEquals("Spotify: no extension had it", r["attempt"]!!.jsonObject.str("fallback"))
         // A song none had a moment ago is not asked again (until the sources change).
         val missed = audio("track0000000000000000c")
@@ -268,13 +326,16 @@ class ApiTest {
         // "Search again" in the playback details forgets that miss and asks every source anew, without the refused note.
         val refreshed = ok("POST", "/v1/audio/again", """{"track":${track("track0000000000000000c")},"refresh":true}""")
         assertEquals("not-found", refreshed.str("reason"))
-        assertEquals(listOf(none), asked(refreshed).map { it.str("extension") })
+        assertEquals(listOf(none, flac), asked(refreshed).map { it.str("extension") })
+        assertEquals("not-found", asked(refreshed)[0].str("outcome"))
+        assertEquals("below Spotify", asked(refreshed)[1].str("skippedReason"))
         assertFalse(refreshed["attempt"]!!.jsonObject.str("fallback").contains("refused"))
 
         order("spotify", none, flac)
         val first = audio("track0000000000000000d")
         assertEquals("spotify-first", first.str("reason"))
-        assertTrue(asked(first).isEmpty())
+        assertEquals(listOf(none, flac), asked(first).map { it.str("extension") })
+        assertTrue(asked(first).all { it.str("outcome") == "skipped" && it.str("skippedReason") == "below Spotify" })
         assertEquals("Spotify: no source to ask", first["attempt"]!!.jsonObject.str("fallback"))
     }
 
@@ -607,5 +668,463 @@ class ApiTest {
         assertEquals("42", ok("GET", "/v1/store/downloads?repo=alice/good").str("downloads"))
         assertEquals(JsonNull, ok("GET", "/v1/store/downloads?repo=bob/none")["downloads"])
         assertEquals(400, call("GET", "/v1/store/downloads?repo=../x").first)
+    }
+
+    // ── Stage 1: manual scan parity, async scan jobs, grace period, latestAny, audioFrom, typo ──
+
+    private fun extResp(status: Int, body: String) = ExtHttpResponse(status, emptyMap(), body)
+
+    @Test fun manualScanReprobesInactiveAndBypassesCooldown() {
+        val statusLive = AtomicBoolean(false)
+        val rateLimited = AtomicBoolean(true)
+        val statusCalls = AtomicInteger(0)
+        val audioCalls = AtomicInteger(0)
+        sendHandler.set { req, _ ->
+            when {
+                req.url.endsWith("/status") -> {
+                    statusCalls.incrementAndGet()
+                    if (statusLive.get()) extResp(200, """{"live":true}""")
+                    else extResp(200, """{"live":false,"detail":"sign in required"}""")
+                }
+                req.url.endsWith("/audio") -> {
+                    audioCalls.incrementAndGet()
+                    if (rateLimited.get()) extResp(200, """{"outcome":"rate-limited","retryAfterMs":900000}""")
+                    else extResp(200, """{"url":"https://media.example.com/ok.flac","mimeType":"audio/flac","codec":"flac","bitDepth":24,"sampleRate":96000}""")
+                }
+                else -> extResp(404, "")
+            }
+        }
+        val probeExt = installInline(
+            "test.pc.reprobe",
+            "Reprobe Source",
+            """
+            myspoti.provide('status', function () {
+              return JSON.parse(myspoti.http.get('https://api.example.test/status').body);
+            });
+            myspoti.provide('audio-source', function (track) {
+              return { url: 'https://media.example.com/' + track.id + '.flac', mimeType: 'audio/flac', codec: 'flac', bitDepth: 16, sampleRate: 44100 };
+            });
+            """.trimIndent(),
+        )
+        val cdExt = installInline(
+            "test.pc.cooldown",
+            "Cooldown Source",
+            """
+            myspoti.provide('audio-source', function (track) {
+              return JSON.parse(myspoti.http.get('https://api.example.test/audio').body);
+            });
+            """.trimIndent(),
+        )
+        waitUntil { runner.statusOf(probeExt)?.live == false }
+        order(probeExt, "spotify", cdExt)
+
+        // 1) Automatic lookup skips inactive source within the 5-minute window and preserves skip reasons.
+        val autoInactive = audio("track10000000000000001")
+        assertFalse(autoInactive["found"]!!.jsonPrimitive.boolean)
+        assertEquals("inactive", autoInactive.str("reason"))
+        val autoAsks = asked(autoInactive).associateBy { it.str("extension") }
+        assertEquals("inactive: sign in required", autoAsks.getValue(probeExt).str("skippedReason"))
+        assertEquals("below Spotify", autoAsks.getValue(cdExt).str("skippedReason"))
+
+        // 2) Manual scan force re-probes even within 5 min; while still inactive, records skipped with accurate detail.
+        val probesBefore = statusCalls.get()
+        val stillInactiveStart = ok("POST", "/v1/audio/scan", """{"track":${track("track10000000000000001")}}""")
+        val stillInactive = awaitScan(stillInactiveStart.str("scanId"))
+        assertTrue(statusCalls.get() > probesBefore)
+        assertEquals("done", stillInactive.str("status"))
+        assertFalse(stillInactive["found"]!!.jsonPrimitive.boolean)
+        assertEquals("inactive", stillInactive.str("reason"))
+        val stillItem = stillInactive["items"]!!.jsonArray.map { it.jsonObject }.first { it.str("id") == probeExt }
+        assertEquals("skipped", stillItem.str("state"))
+        assertEquals("inactive: sign in required", stillItem.str("detail"))
+
+        // 3) Once status recovers (live: true), manual scan force re-probes immediately and gets audio.
+        statusLive.set(true)
+        val recoveredStart = ok("POST", "/v1/audio/scan", """{"track":${track("track10000000000000001")}}""")
+        val recovered = awaitScan(recoveredStart.str("scanId"))
+        assertEquals("done", recovered.str("status"))
+        assertTrue(recovered["found"]!!.jsonPrimitive.boolean)
+        assertEquals(probeExt, recovered["audio"]!!.jsonObject.str("extension"))
+
+        // 4) Cooldown bypass: trigger 15-minute cooldown on cdExt, verify automatic skips it, manual bypasses it.
+        order(cdExt, "spotify", probeExt)
+        val firstCd = audio("track10000000000000002")
+        assertFalse(firstCd["found"]!!.jsonPrimitive.boolean)
+        assertEquals("rate-limited", asked(firstCd).first { it.str("extension") == cdExt }.str("outcome"))
+        assertNotNull(runner.cooldownOf(cdExt))
+
+        val autoCd = audio("track10000000000000003")
+        assertFalse(autoCd["found"]!!.jsonPrimitive.boolean)
+        assertEquals("set-aside", autoCd.str("reason"))
+        assertTrue(asked(autoCd).first { it.str("extension") == cdExt }.str("skippedReason").startsWith("set aside: rate-limited"))
+
+        // Manual scan (and refresh=true) bypasses cooldown and succeeds once the server recovers.
+        rateLimited.set(false)
+        val callsBeforeManual = audioCalls.get()
+        val refreshed = ok("POST", "/v1/audio/again", """{"track":${track("track10000000000000003")},"refresh":true}""")
+        assertTrue(refreshed["found"]!!.jsonPrimitive.boolean)
+        assertEquals(cdExt, refreshed.str("extension"))
+        assertTrue(audioCalls.get() > callsBeforeManual)
+    }
+
+    @Test fun disabledAndBelowSpotifyTakePriorityOverInactiveAndAllSkippedReasonsArePreserved() {
+        sendHandler.set { req, _ ->
+            if (req.url.endsWith("/status")) extResp(200, """{"live":false,"detail":"needs login"}""")
+            else extResp(404, "")
+        }
+        val statusScript = """
+            myspoti.provide('status', function () {
+              return JSON.parse(myspoti.http.get('https://api.example.test/status').body);
+            });
+            myspoti.provide('audio-source', function () { return null; });
+        """.trimIndent()
+        val disabledExt = installInline("test.pc.disabled", "Disabled Source", statusScript)
+        val activeInactive = installInline("test.pc.above.inactive", "Above Inactive", statusScript)
+        val belowInactive = installInline("test.pc.below.inactive", "Below Inactive", statusScript)
+        waitUntil { runner.statusOf(activeInactive)?.live == false && runner.statusOf(belowInactive)?.live == false }
+        ok("POST", "/v1/extensions/$disabledExt/enabled", """{"enabled":false}""")
+        order(disabledExt, activeInactive, "spotify", belowInactive)
+
+        // Both automatic audio and manual scan must follow: disabled -> below Spotify -> inactive.
+        val auto = audio("track20000000000000001")
+        assertFalse(auto["found"]!!.jsonPrimitive.boolean)
+        assertEquals("inactive", auto.str("reason"))
+        val autoById = asked(auto).associateBy { it.str("extension") }
+        assertEquals(listOf(disabledExt, activeInactive, belowInactive), asked(auto).map { it.str("extension") })
+        assertEquals("disabled", autoById.getValue(disabledExt).str("skippedReason"))
+        assertEquals("inactive: needs login", autoById.getValue(activeInactive).str("skippedReason"))
+        // Below-Spotify inactive extension MUST be recorded as below Spotify, NOT inactive.
+        assertEquals("below Spotify", autoById.getValue(belowInactive).str("skippedReason"))
+
+        val scanDone = awaitScan(ok("POST", "/v1/audio/scan", """{"track":${track("track20000000000000001")}}""").str("scanId"))
+        assertEquals("done", scanDone.str("status"))
+        assertFalse(scanDone["found"]!!.jsonPrimitive.boolean)
+        assertEquals("inactive", scanDone.str("reason"))
+        val itemsById = scanDone["items"]!!.jsonArray.map { it.jsonObject }.associateBy { it.str("id") }
+        assertEquals("disabled", itemsById.getValue(disabledExt).str("detail"))
+        assertEquals("inactive: needs login", itemsById.getValue(activeInactive).str("detail"))
+        assertEquals("below Spotify", itemsById.getValue(belowInactive).str("detail"))
+
+        // When all extensions are disabled, reason is no-source and disabled skip reasons are preserved.
+        ok("POST", "/v1/extensions/$activeInactive/enabled", """{"enabled":false}""")
+        ok("POST", "/v1/extensions/$belowInactive/enabled", """{"enabled":false}""")
+        val allOff = audio("track20000000000000002")
+        assertEquals("no-source", allOff.str("reason"))
+        assertTrue(asked(allOff).all { it.str("skippedReason") == "disabled" })
+    }
+
+    @Test fun firstInOrderWithinHandlesNormalDelayedAndRefusedTopSource() {
+        val slowDelayMs = AtomicInteger(0)
+        val slowMode = AtomicReference("ok")
+        sendHandler.set { req, _ ->
+            if (req.url.endsWith("/slow")) {
+                val ms = slowDelayMs.get()
+                if (ms > 0) Thread.sleep(ms.toLong())
+                when (slowMode.get()) {
+                    "ok" -> extResp(200, """{"url":"https://media.example.com/slow.flac","mimeType":"audio/flac","codec":"flac","bitDepth":24,"sampleRate":96000}""")
+                    "aac" -> extResp(200, """{"url":"https://media.example.com/slow.m4a","mimeType":"audio/mp4","codec":"aac"}""")
+                    else -> extResp(200, """{"outcome":"not-found"}""")
+                }
+            } else {
+                extResp(404, "")
+            }
+        }
+        val first = installInline(
+            "test.pc.first",
+            "First Source",
+            """
+            myspoti.provide('audio-source', function (track) {
+              return JSON.parse(myspoti.http.get('https://api.example.test/slow').body);
+            });
+            """.trimIndent(),
+        )
+        val second = install("flac")
+        order(first, second, "spotify")
+
+        // 1) Top source answers normally within grace -> top source wins.
+        slowDelayMs.set(50)
+        slowMode.set("ok")
+        val normal = audio("track30000000000000001")
+        assertTrue(normal["found"]!!.jsonPrimitive.boolean)
+        assertEquals(first, normal.str("extension"))
+
+        // 2) Top source delayed past 1,500ms grace -> fast 2nd source adopted after ~1.5s grace (not full 4.5s).
+        slowDelayMs.set(4_500)
+        slowMode.set("ok")
+        val t0 = System.currentTimeMillis()
+        val delayed = audio("track30000000000000002")
+        val elapsed = System.currentTimeMillis() - t0
+        assertTrue("expected adoption before slow source finished, took $elapsed ms", elapsed < 3_500)
+        assertTrue("expected grace period wait (~1500ms), took $elapsed ms", elapsed >= 1_200)
+        assertTrue(delayed["found"]!!.jsonPrimitive.boolean)
+        assertEquals(second, delayed.str("extension"))
+        assertEquals("skipped", asked(delayed).first { it.str("extension") == first }.str("outcome"))
+        assertEquals("not needed: another source answered first", asked(delayed).first { it.str("extension") == first }.str("skippedReason"))
+
+        // 3) Top source refuses (unplayable AAC) -> 2nd source adopted immediately without waiting 1.5s grace.
+        slowDelayMs.set(10)
+        slowMode.set("aac")
+        val tRefuse = System.currentTimeMillis()
+        val refusedScan = awaitScan(ok("POST", "/v1/audio/scan", """{"track":${track("track30000000000000003")}}""").str("scanId"))
+        val refuseElapsed = System.currentTimeMillis() - tRefuse
+        assertTrue("refusal should not wait full grace, took $refuseElapsed ms", refuseElapsed < 1_200)
+        assertTrue(refusedScan["found"]!!.jsonPrimitive.boolean)
+        assertEquals(second, refusedScan["audio"]!!.jsonObject.str("extension"))
+        val itemsById = refusedScan["items"]!!.jsonArray.map { it.jsonObject }.associateBy { it.str("id") }
+        assertEquals("skipped", itemsById.getValue(first).str("state"))
+        assertTrue(itemsById.getValue(first).str("detail").contains("aac is not one of"))
+        assertEquals("ok", itemsById.getValue(second).str("state"))
+        assertTrue(itemsById.getValue(second)["chosen"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test fun latestAnyAndAttemptIdTargetedNotesWorkAndEveryAttemptHasNumericId() {
+        val flac = install("flac")
+        val none = install("nohave")
+        order(flac, "spotify", none)
+
+        // Attempt 1 succeeds (chosen = flac).
+        val first = audio("track40000000000000001")
+        val firstAttempt = first["attempt"]!!.jsonObject
+        val firstId = firstAttempt["id"]!!.jsonPrimitive.long
+        assertTrue(firstId > 0)
+        assertEquals(flac, firstAttempt.str("chosen"))
+
+        // Attempt 2 fails (chosen = null).
+        order(none, "spotify", flac)
+        val second = ok("POST", "/v1/audio/again", """{"track":${track("track40000000000000001")},"refresh":true}""")
+        val secondAttempt = second["attempt"]!!.jsonObject
+        val secondId = secondAttempt["id"]!!.jsonPrimitive.long
+        assertTrue(secondId > firstId)
+        assertEquals(JsonNull, secondAttempt["chosen"])
+
+        // GET /v1/attempts/latest returns latestAny (attempt 2, NOT earlier chosen attempt 1).
+        val latest = ok("GET", "/v1/attempts/latest?track=track40000000000000001")["attempt"]!!.jsonObject
+        assertEquals(secondId, latest["id"]!!.jsonPrimitive.long)
+        assertEquals(JsonNull, latest["chosen"])
+
+        // POST /v1/attempts/note with explicit attemptId updates ONLY attempt 1.
+        val noteFirst = ok(
+            "POST",
+            "/v1/attempts/note",
+            """{"trackId":"track40000000000000001","attemptId":$firstId,"open":{"ok":false,"ms":90,"httpStatus":403,"error":"HTTP 403"}}""",
+        )["attempt"]!!.jsonObject
+        assertEquals(firstId, noteFirst["id"]!!.jsonPrimitive.long)
+        assertEquals(403, noteFirst["open"]!!.jsonObject["httpStatus"]!!.jsonPrimitive.int)
+        assertEquals(null, runner.attempts.find(secondId)!!.open)
+
+        // POST /v1/attempts/note without attemptId updates latestAny (attempt 2, NOT attempt 1).
+        val noteLatest = ok(
+            "POST",
+            "/v1/attempts/note",
+            """{"trackId":"track40000000000000001","error":"PLAY_FAIL"}""",
+        )["attempt"]!!.jsonObject
+        assertEquals(secondId, noteLatest["id"]!!.jsonPrimitive.long)
+        assertEquals("PLAY_FAIL", noteLatest.str("error"))
+        assertEquals(null, runner.attempts.find(firstId)!!.error)
+
+        // Non-existent attemptId does not touch latestAny and returns null; malformed attemptId returns 400.
+        assertEquals(JsonNull, ok("POST", "/v1/attempts/note", """{"trackId":"track40000000000000001","attemptId":99999,"error":"NOOP"}""")["attempt"])
+        assertEquals(400, call("POST", "/v1/attempts/note", """{"trackId":"track40000000000000001","attemptId":"bad"}""").first)
+
+        // Pick and scan attempts also include numeric id.
+        val picked = ok("POST", "/v1/audio/pick", """{"track":${track("track40000000000000001")},"source":"$flac"}""")
+        assertTrue(picked["attempt"]!!.jsonObject["id"]!!.jsonPrimitive.long > secondId)
+        val scan = awaitScan(ok("POST", "/v1/audio/scan", """{"track":${track("track40000000000000001")}}""").str("scanId"))
+        assertTrue(scan["attempt"]!!.jsonObject["id"]!!.jsonPrimitive.long > picked["attempt"]!!.jsonObject["id"]!!.jsonPrimitive.long)
+    }
+
+    @Test fun asyncScanLifecycleCancellationPriorAskingCancellationAndFixedLengthResponse() {
+        val enteredAudio = CountDownLatch(1)
+        val blockSlow = AtomicBoolean(true)
+        sendHandler.set { req, _ ->
+            if (req.url.endsWith("/gate")) {
+                enteredAudio.countDown()
+                val end = System.currentTimeMillis() + 5_000
+                while (blockSlow.get() && System.currentTimeMillis() < end) {
+                    Thread.sleep(25)
+                }
+                extResp(200, """{"url":"https://media.example.com/gated.flac","mimeType":"audio/flac","codec":"flac","bitDepth":16,"sampleRate":44100}""")
+            } else {
+                extResp(404, "")
+            }
+        }
+        val gated = installInline(
+            "test.pc.gated",
+            "Gated Source",
+            """
+            myspoti.provide('audio-source', function (track) {
+              return JSON.parse(myspoti.http.get('https://api.example.test/gate').body);
+            });
+            """.trimIndent(),
+        )
+        order(gated, "spotify")
+
+        // 1) Unknown scanId returns 404.
+        assertEquals(404, call("GET", "/v1/audio/scan/doesNotExist123").first)
+        assertEquals(404, call("POST", "/v1/audio/scan/doesNotExist123/cancel").first)
+
+        // 2) Start scan -> immediate HTTP 200 with Content-Length -> cancel while running -> zero empty PlayAttempt.
+        val attemptsBeforeCancel = runner.attempts.last().size
+        val startReq = HttpRequest.newBuilder(URI("http://127.0.0.1:$port/v1/audio/scan"))
+            .POST(HttpRequest.BodyPublishers.ofString("""{"track":${track("track50000000000000001")}}"""))
+            .header("Content-Type", "application/json")
+            .header("X-Hangul-Token", token)
+            .build()
+        val rawStart = client.send(startReq, HttpResponse.BodyHandlers.ofString())
+        assertEquals(200, rawStart.statusCode())
+        assertTrue(rawStart.headers().firstValue("Content-Length").isPresent)
+        val initial = Json.parseToJsonElement(rawStart.body()).jsonObject
+        val scanId = initial.str("scanId")
+        assertEquals("track50000000000000001", initial.str("trackId"))
+        assertEquals("running", initial.str("status"))
+        assertEquals(1, initial["total"]!!.jsonPrimitive.int)
+        assertEquals(0, initial["completed"]!!.jsonPrimitive.int)
+        assertFalse(initial["found"]!!.jsonPrimitive.boolean)
+        assertEquals(JsonNull, initial["audio"])
+        assertEquals(JsonNull, initial["attempt"])
+
+        assertTrue(enteredAudio.await(3, TimeUnit.SECONDS))
+        val canceled = ok("POST", "/v1/audio/scan/$scanId/cancel")
+        assertEquals("canceled", canceled.str("status"))
+        assertFalse(canceled["found"]!!.jsonPrimitive.boolean)
+        assertEquals(JsonNull, canceled["audio"])
+        assertEquals(JsonNull, canceled["attempt"])
+        // Idempotent second cancel.
+        val canceledAgain = ok("POST", "/v1/audio/scan/$scanId/cancel")
+        assertEquals("canceled", canceledAgain.str("status"))
+        Thread.sleep(150)
+        // Cancelled scan must NOT leave any empty/incomplete PlayAttempt.
+        assertEquals(attemptsBeforeCancel, runner.attempts.last().size)
+        assertEquals(JsonNull, ok("GET", "/v1/attempts/latest?track=track50000000000000001")["attempt"])
+
+        // 3) Prior in-flight asking cancelled by manual scan without ExtensionBusy or empty PlayAttempt.
+        val askingEntered = CountDownLatch(1)
+        val allowSecondCall = AtomicBoolean(false)
+        val callCount = AtomicInteger(0)
+        sendHandler.set { req, _ ->
+            if (req.url.endsWith("/gate")) {
+                val n = callCount.incrementAndGet()
+                if (n == 1) {
+                    askingEntered.countDown()
+                    Thread.sleep(5_000)
+                }
+                allowSecondCall.set(true)
+                extResp(200, """{"url":"https://media.example.com/fresh.flac","mimeType":"audio/flac","codec":"flac","bitDepth":24,"sampleRate":48000}""")
+            } else {
+                extResp(404, "")
+            }
+        }
+        val slowAudioResult = AtomicReference<JsonObject?>(null)
+        val slowThread = Thread {
+            slowAudioResult.set(ok("POST", "/v1/audio", """{"track":${track("track50000000000000002")}}"""))
+        }.apply { start() }
+        assertTrue(askingEntered.await(3, TimeUnit.SECONDS))
+
+        val scanStart = ok("POST", "/v1/audio/scan", """{"track":${track("track50000000000000002")}}""")
+        val scanDone = awaitScan(scanStart.str("scanId"))
+        slowThread.join(3_000)
+        assertEquals("done", scanDone.str("status"))
+        assertTrue(scanDone["found"]!!.jsonPrimitive.boolean)
+        val scanAudio = scanDone["audio"]!!.jsonObject
+        assertEquals(gated, scanAudio.str("extension"))
+        assertEquals("https://media.example.com/fresh.flac", scanAudio["stream"]!!.jsonObject.str("url"))
+        assertEquals(scanDone["attempt"]!!.jsonObject["id"], scanAudio["attempt"]!!.jsonObject["id"])
+        // Exactly one PlayAttempt for track50000000000000002 (no empty attempt from cancelled prior asking).
+        val track2Attempts = runner.attempts.last().filter { it.trackId == "track50000000000000002" }
+        assertEquals(1, track2Attempts.size)
+        assertEquals(gated, track2Attempts.single().chosen)
+
+        // Cancel on an already-done scan preserves its completed state.
+        val cancelAfterDone = ok("POST", "/v1/audio/scan/${scanStart.str("scanId")}/cancel")
+        assertEquals("done", cancelAfterDone.str("status"))
+        assertTrue(cancelAfterDone["found"]!!.jsonPrimitive.boolean)
+        assertEquals(scanDone["attempt"], cancelAfterDone["attempt"])
+    }
+
+    @Test fun audioFromWaitsForStartupAndReprobesInactiveAndBypassesCooldown() {
+        val statusLive = AtomicBoolean(false)
+        val rateLimited = AtomicBoolean(true)
+        val startupDelayMs = AtomicInteger(0)
+        sendHandler.set { req, _ ->
+            when {
+                req.url.endsWith("/boot") -> {
+                    val ms = startupDelayMs.get()
+                    if (ms > 0) Thread.sleep(ms.toLong())
+                    extResp(200, "ok")
+                }
+                req.url.endsWith("/status") -> {
+                    if (statusLive.get()) extResp(200, """{"live":true}""")
+                    else extResp(200, """{"live":false,"detail":"login needed"}""")
+                }
+                req.url.endsWith("/audio") -> {
+                    if (rateLimited.get()) extResp(200, """{"outcome":"rate-limited","retryAfterMs":900000}""")
+                    else extResp(200, """{"url":"https://media.example.com/picked.flac","mimeType":"audio/flac","codec":"flac","bitDepth":24,"sampleRate":48000}""")
+                }
+                else -> extResp(404, "")
+            }
+        }
+        val extId = installInline(
+            "test.pc.bootpick",
+            "Boot Pick Source",
+            """
+            myspoti.http.get('https://api.example.test/boot');
+            myspoti.provide('status', function () {
+              return JSON.parse(myspoti.http.get('https://api.example.test/status').body);
+            });
+            myspoti.provide('audio-source', function (track) {
+              return JSON.parse(myspoti.http.get('https://api.example.test/audio').body);
+            });
+            """.trimIndent(),
+        )
+        waitUntil { runner.statusOf(extId)?.live == false }
+
+        // 1) Reopen runner with slow extension startup (450ms) and call /v1/audio/pick immediately while !ready.
+        startupDelayMs.set(450)
+        statusLive.set(true)
+        rateLimited.set(false)
+        reopen()
+        assertFalse("expected runner still starting", runner.ready)
+        val pickedAtBoot = ok("POST", "/v1/audio/pick", """{"track":${track("track60000000000000001")},"source":"$extId"}""")
+        assertTrue(pickedAtBoot["found"]!!.jsonPrimitive.boolean)
+        assertEquals(extId, pickedAtBoot.str("extension"))
+
+        // 2) Put extension into cooldown, then pick it explicitly -> bypasses cooldown and succeeds.
+        rateLimited.set(true)
+        val failedOnce = audio("track60000000000000002")
+        assertFalse(failedOnce["found"]!!.jsonPrimitive.boolean)
+        assertNotNull(runner.cooldownOf(extId))
+
+        rateLimited.set(false)
+        val pickedOverCooldown = ok("POST", "/v1/audio/pick", """{"track":${track("track60000000000000003")},"source":"$extId"}""")
+        assertTrue(pickedOverCooldown["found"]!!.jsonPrimitive.boolean)
+        assertEquals(extId, pickedOverCooldown.str("extension"))
+
+        // 3) Mark extension inactive, verify pick re-probes: still inactive -> reason "inactive"; recovered -> succeeds immediately.
+        statusLive.set(false)
+        reopen()
+        waitUntil { runner.statusOf(extId)?.live == false }
+        val pickedStillInactive = ok("POST", "/v1/audio/pick", """{"track":${track("track60000000000000004")},"source":"$extId"}""")
+        assertFalse(pickedStillInactive["found"]!!.jsonPrimitive.boolean)
+        assertEquals("inactive", pickedStillInactive.str("reason"))
+        assertEquals("inactive: login needed", asked(pickedStillInactive).single().str("skippedReason"))
+
+        statusLive.set(true)
+        val pickedRecovered = ok("POST", "/v1/audio/pick", """{"track":${track("track60000000000000005")},"source":"$extId"}""")
+        assertTrue(pickedRecovered["found"]!!.jsonPrimitive.boolean)
+        assertEquals(extId, pickedRecovered.str("extension"))
+    }
+
+    @Test fun tamperedPackageDisablesExtensionWithOnThisPcMessage() {
+        val flac = install("flac")
+        // Replace package.zip with another valid zip so sha256 differs from registry.
+        File(data, "$flac/package.zip").writeBytes(pack("nohave"))
+        reopen()
+        waitUntil { runner.ready }
+        val ext = ok("GET", "/v1/extensions")["extensions"]!!.jsonArray
+            .map { it.jsonObject }
+            .first { it.str("id") == flac }
+        assertFalse(ext["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals("its package changed on this PC", ext.str("disabledReason"))
+        assertFalse(ext.str("disabledReason").contains("phone"))
     }
 }

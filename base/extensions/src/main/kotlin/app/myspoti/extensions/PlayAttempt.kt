@@ -119,6 +119,34 @@ class PlayAttempts(private val capacity: Int = 20, private val clock: () -> Long
         return id
     }
 
+    /** Records a completed attempt for [trackId] atomically, returning its id. */
+    @Synchronized
+    fun record(
+        trackId: String,
+        title: String,
+        ahead: Boolean = false,
+        requestedQuality: String? = null,
+        build: (PlayAttempt) -> PlayAttempt,
+    ): Long {
+        val id = nextId++
+        ring.addLast(build(PlayAttempt(id, clock(), trackId, title, requestedQuality, ahead)))
+        while (ring.size > capacity) ring.removeFirst()
+        return id
+    }
+
+    /** The attempt with [id] if still in the ring, or null. */
+    @Synchronized
+    fun find(id: Long): PlayAttempt? = ring.firstOrNull { it.id == id }
+
+    /** Removes [id] from the ring if present (e.g. a cancelled attempt). */
+    @Synchronized
+    fun remove(id: Long): Boolean {
+        val i = ring.indexOfFirst { it.id == id }
+        if (i < 0) return false
+        ring.removeAt(i)
+        return true
+    }
+
     /** Changes the attempt [id] (gone from the ring: nothing). */
     @Synchronized
     fun update(id: Long, change: (PlayAttempt) -> PlayAttempt) {
@@ -131,6 +159,13 @@ class PlayAttempts(private val capacity: Int = 20, private val clock: () -> Long
     fun updateLatest(trackId: String, change: (PlayAttempt) -> PlayAttempt) {
         val i = ring.indexOfLast { it.trackId == trackId && it.chosen != null }.takeIf { it >= 0 }
             ?: ring.indexOfLast { it.trackId == trackId }.takeIf { it >= 0 } ?: return
+        ring[i] = change(ring[i])
+    }
+
+    /** Changes the most recent attempt of [trackId] in chronological order (none: nothing). */
+    @Synchronized
+    fun updateLatestAny(trackId: String, change: (PlayAttempt) -> PlayAttempt) {
+        val i = ring.indexOfLast { it.trackId == trackId }.takeIf { it >= 0 } ?: return
         ring[i] = change(ring[i])
     }
 

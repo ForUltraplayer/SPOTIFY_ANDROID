@@ -149,4 +149,28 @@ class PlayAttemptTest {
         assertNull(r.latestAny("t1")!!.chosen)
         assertEquals("Spotify: no extension had it", r.latestAny("t1")!!.fallback)
     }
+
+    @Test fun recordFindRemoveAndUpdateLatestAnyOperateAtomically() {
+        val r = PlayAttempts(capacity = 5)
+        val first = r.record("t1", "Song") { it.copy(chosen = "ext1") }
+        val second = r.record("t1", "Song") { it.copy(fallback = "Spotify: no extension had it") }
+
+        assertEquals("ext1", r.find(first)!!.chosen)
+        assertNull(r.find(999L))
+
+        // updateLatestAny updates chronological newest (second), not earlier chosen (first).
+        r.updateLatestAny("t1") { it.copy(error = "open-failed") }
+        assertNull(r.find(first)!!.error)
+        assertEquals("open-failed", r.find(second)!!.error)
+
+        // Targeted update(first) leaves second untouched.
+        r.update(first) { it.copy(open = PlayAttempt.Open(true, 42, 206)) }
+        assertEquals(206, r.find(first)!!.open!!.httpStatus)
+        assertNull(r.find(second)!!.open)
+
+        assertTrue(r.remove(second))
+        assertFalse(r.remove(second))
+        assertNull(r.find(second))
+        assertEquals(first, r.latestAny("t1")!!.id)
+    }
 }

@@ -48,9 +48,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -61,6 +64,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.IOException
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -93,6 +98,8 @@ class Runner(
 ) : AutoCloseable {
     companion object {
         const val AUDIO_MS = HookBudgets.AUDIO
+        /** How long a source above one that answered is still waited for ([firstInOrderWithin]). */
+        const val AUDIO_GRACE_MS = 1_500L
         private const val ONLINE_MS = HookBudgets.ONLINE
         private const val SETTING_MS = HookBudgets.SETTING
         private const val SETTING_PAUSE_MS = 800L
@@ -105,6 +112,9 @@ class Runner(
         private const val AUTH_MS = HookBudgets.AUTH
         /** An answer is reused for a replay or the ask when the song starts a while, then asked again (addresses expire). */
         private const val KEEP_MS = 10 * 60_000L
+        private const val SCAN_TTL_MS = 5 * 60_000L
+        private const val MAX_FINISHED_SCANS = 16
+        private const val CANCEL_JOIN_MS = 1_000L
         private val SOURCE_HOOKS = setOf(Hook.AUDIO_SOURCE, Hook.DOWNLOAD_SOURCE)
     }
 
@@ -147,6 +157,7 @@ class Runner(
      * (counted by the window), plus the 10 minutes it may first spend installing the WebView2 runtime, plus a margin.
      */
     @Volatile internal var authHelperMs = AuthRequest.TIMEOUT_MS + 10 * 60_000L + 60_000L
+    @Volatile internal var audioGraceMs = AUDIO_GRACE_MS
 
     @Volatile private var provided: Pair<List<String>, List<String>> = emptyList<String>() to emptyList()
 
@@ -184,6 +195,13 @@ class Runner(
     val ready: Boolean get() = started.isCompleted
 
     override fun close() {
+        val jobsToCancel = mutableListOf<Job>()
+        asking.keys.toList().forEach { asking.remove(it)?.let { j -> jobsToCancel += j } }
+        synchronized(scanLock) {
+            scans.values.forEach { sj -> sj.job?.let { jobsToCancel += it } }
+            activeScanId = null
+        }
+        jobsToCancel.forEach { it.cancel() }
         authWindows.keys.toList().forEach(::cancelAuth)
         runtimes.keys.toList().forEach { runtimes.remove(it)?.close() }
         scope.cancel()
@@ -412,139 +430,794 @@ class Runner(
         val fresh get() = System.currentTimeMillis() < expiresAt
     }
     private val known = ConcurrentHashMap<String, Known>()
-    private val asking = ConcurrentHashMap<String, CompletableDeferred<AudioResult?>>()
+    private val asking = ConcurrentHashMap<String, Deferred<AudioResult>>()
+
+    private class ScanJob(
+        @Volatile var snapshot: ScanSnapshot,
+        @Volatile var job: Job? = null,
+        @Volatile var finishedAt: Long = 0L,
+    )
+
+    private val scanLock = Any()
+    private val scanRandom = SecureRandom()
+    private val scans = LinkedHashMap<String, ScanJob>()
+    private var activeScanId: String? = null
+
+    private data class LookupOptions(
+        val ahead: Boolean = false,
+        val reprobeInactive: Boolean = false,
+        val bypassCooldown: Boolean = false,
+        val recordMiss: Boolean = true,
+        val timeoutMs: Long = AUDIO_MS,
+        val graceMs: Long = AUDIO_GRACE_MS,
+        val labelSuffix: String = "",
+    )
+
+    private interface LookupObserver {
+        fun onClassified(total: Int, items: List<ScanItem>) {}
+        fun onProbing(ids: Set<String>) {}
+        fun onChecking(ids: Set<String>) {}
+        fun onItemSettled(item: ScanItem, completed: Int) {}
+        fun onCommit(
+            winnerId: String?,
+            finalItems: List<ScanItem>,
+            total: Int,
+            result: () -> AudioResult,
+        ): AudioResult? = result()
+    }
+
+    private object NoopObserver : LookupObserver
 
     /**
      * [track]'s audio, as the Android player's data source resolves it (ExtensionAudio.resolve): an
      * answer kept for the song (asked ahead a moment ago) is played as given; an ask out for it is
-     * waited for; else the sources are asked ([audio]). [again]: its address was refused, the kept
-     * answer is dropped and the sources are asked anew.
-     */
-    /**
-     * [again]: its address was refused, every source is asked anew. [refresh]: the person asked for a new search
-     * ("Search again" in the playback details): the same, and a miss under a minute old is forgotten too.
+     * waited for; else the sources are asked ([audio]).
+     * [again]: its address was refused, every source is asked anew. [refresh]: the person asked for a
+     * manual re-scan ("Search again" in playback details): cancels any prior lookup/scan, forgets
+     * recent misses, force re-probes inactive sources, and bypasses cooldowns.
      */
     suspend fun resolve(track: TrackInfo, accept: Accept, ahead: Boolean = false, again: Boolean = false, refresh: Boolean = false): AudioResult {
         val key = track.id
         if (refresh) {
+            cancelPrior(key, cancelActiveScan = true)
             known.remove(key)
             misses.forget(key)
-        } else if (again) {
+            val mine = scope.async(start = CoroutineStart.LAZY) {
+                scanAudioInternal(track, accept)
+            }
+            asking[key] = mine
+            mine.invokeOnCompletion { asking.remove(key, mine) }
+            mine.start()
+            return awaitAsking(mine)
+        }
+        if (again) {
+            cancelPrior(key, cancelActiveScan = false)
             known.remove(key)
             noteAttempt(key) { it.copy(fallback = "asked the extensions again: its address was refused (expired or gone)") }
         }
         known[key]?.takeIf { it.fresh && accept.refusal(it.stream) == null }?.let { return AudioResult(it.stream, it.attempt, expiresAt = it.expiresAt) }
-        if (!again && !refresh) asking[key]?.let { pending -> withTimeoutOrNull(AUDIO_MS) { pending.await() }?.takeIf { it.stream != null && accept.refusal(it.stream) == null }?.let { return it } }
-        val mine = CompletableDeferred<AudioResult?>()
-        asking[key] = mine
-        try {
-            val r = audio(track, accept, ahead = ahead)
-            val kept = r.stream?.let { Known(it, r.attempt).also { k -> known[key] = k } }
-            return AudioResult(r.stream, r.attempt, r.reason, kept?.expiresAt).also { mine.complete(it) }
-        } catch (t: Throwable) {
-            mine.complete(null); throw t
-        } finally {
-            asking.remove(key, mine)
+        if (!again) {
+            asking[key]?.let { pending ->
+                val waited = try {
+                    withTimeoutOrNull(AUDIO_MS) { pending.await() }
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+                waited?.takeIf { it.stream != null && accept.refusal(it.stream) == null }?.let { return it }
+            }
         }
+        val mine = scope.async(start = CoroutineStart.LAZY) {
+            audio(track, accept, ahead = ahead)
+        }
+        asking[key] = mine
+        mine.invokeOnCompletion { asking.remove(key, mine) }
+        mine.start()
+        return awaitAsking(mine)
+    }
+
+    private suspend fun awaitAsking(task: Deferred<AudioResult>): AudioResult = try {
+        task.await()
+    } catch (e: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        AudioResult(null, -1, "canceled")
     }
 
     /**
      * Where [track]'s audio is, from the first extension (in the order) that knows and gives what
      * the PC plays. [ahead]: asked before the song plays (the extension is told). One [PlayAttempt].
      */
-    suspend fun audio(track: TrackInfo, accept: Accept, timeoutMs: Long = AUDIO_MS, ahead: Boolean = false): AudioResult {
-        val attempt = attempts.start(track.id, track.title, ahead)
-        if (misses.skips(track.id, ahead)) {
-            RunnerLog.line("audio: ${track.title}${if (ahead) " (ahead)" else ""} not asked again: no extension had it under a minute ago")
-            attempts.update(attempt) { it.copy(fallback = "Spotify: no extension had it under a minute ago, not asked again") }
-            return AudioResult(null, attempt, "missed-lately")
+    suspend fun audio(track: TrackInfo, accept: Accept, timeoutMs: Long = AUDIO_MS, ahead: Boolean = false, graceMs: Long = audioGraceMs): AudioResult =
+        executeAudioLookup(
+            track = track,
+            accept = accept,
+            opts = LookupOptions(
+                ahead = ahead,
+                reprobeInactive = false,
+                bypassCooldown = false,
+                recordMiss = true,
+                timeoutMs = timeoutMs,
+                graceMs = graceMs,
+            ),
+            observer = NoopObserver,
+        )
+
+    /**
+     * Manual batch audio source scan for [track]: cancels prior in-flight lookups or scans, forgets
+     * recent misses and cached audio, force re-probes inactive extensions above Spotify, bypasses
+     * cooldowns, records disabled and below-Spotify entries in order, and uses [firstInOrderWithin].
+     */
+    suspend fun scanAudio(
+        track: TrackInfo,
+        accept: Accept = Accept.DEFAULT,
+        timeoutMs: Long = AUDIO_MS,
+        graceMs: Long = audioGraceMs,
+    ): AudioResult {
+        cancelPrior(track.id, cancelActiveScan = true)
+        known.remove(track.id)
+        misses.forget(track.id)
+        return scanAudioInternal(track, accept, timeoutMs, graceMs)
+    }
+
+    private suspend fun scanAudioInternal(
+        track: TrackInfo,
+        accept: Accept,
+        timeoutMs: Long = AUDIO_MS,
+        graceMs: Long = audioGraceMs,
+    ): AudioResult = executeAudioLookup(
+        track = track,
+        accept = accept,
+        opts = LookupOptions(
+            ahead = false,
+            reprobeInactive = true,
+            bypassCooldown = true,
+            recordMiss = false,
+            timeoutMs = timeoutMs,
+            graceMs = graceMs,
+            labelSuffix = " (manual scan)",
+        ),
+        observer = NoopObserver,
+    )
+
+    /**
+     * Starts an asynchronous manual scan job for [track], immediately cancelling any prior active
+     * manual scan and any in-flight lookup for [track.id], and returns the initial snapshot.
+     */
+    fun startScan(
+        track: TrackInfo,
+        accept: Accept = Accept.DEFAULT,
+        timeoutMs: Long = AUDIO_MS,
+        graceMs: Long = audioGraceMs,
+    ): ScanSnapshot = launchScan(track) { observer ->
+        executeAudioLookup(
+            track = track,
+            accept = accept,
+            opts = LookupOptions(
+                ahead = false,
+                reprobeInactive = true,
+                bypassCooldown = true,
+                recordMiss = false,
+                timeoutMs = timeoutMs,
+                graceMs = graceMs,
+                labelSuffix = " (manual scan)",
+            ),
+            observer = observer,
+        )
+    }
+
+    internal fun startScan(track: TrackInfo, lookup: suspend () -> AudioResult): ScanSnapshot =
+        launchScan(track) { lookup() }
+
+    private fun launchScan(
+        track: TrackInfo,
+        lookup: suspend (LookupObserver) -> AudioResult,
+    ): ScanSnapshot {
+        val (initialTotal, initialItems) = buildInitialScanItems()
+        val priorJobs = mutableListOf<Job>()
+        val scanId = ByteArray(12).also(scanRandom::nextBytes).let {
+            Base64.getUrlEncoder().withoutPadding().encodeToString(it)
+        }
+        val initial = ScanSnapshot(
+            scanId = scanId,
+            trackId = track.id,
+            status = ScanStatus.RUNNING,
+            total = initialTotal,
+            completed = 0,
+            items = initialItems,
+        )
+        val job: Job
+        synchronized(scanLock) {
+            val now = System.currentTimeMillis()
+            pruneFinishedScansLocked(now)
+            cancelActiveScanLocked(now)?.let { priorJobs += it }
+            asking.remove(track.id)?.let { priorJobs += it }
+            val sj = ScanJob(initial)
+            scans[scanId] = sj
+            activeScanId = scanId
+            job = scope.launch(start = CoroutineStart.LAZY) {
+                runScanJob(scanId, track, priorJobs.toList(), lookup)
+            }
+            sj.job = job
+        }
+        priorJobs.forEach { it.cancel() }
+        job.start()
+        return initial
+    }
+
+    /** Current immutable snapshot for [scanId], or null if unknown or evicted. */
+    fun scanStatus(scanId: String): ScanSnapshot? = synchronized(scanLock) {
+        pruneFinishedScansLocked(System.currentTimeMillis())
+        scans[scanId]?.snapshot
+    }
+
+    /**
+     * Cancels [scanId] if still running (idempotent when already canceled, preserves completed
+     * state when already done). Returns null if [scanId] is unknown or evicted.
+     */
+    fun cancelScan(scanId: String): ScanSnapshot? {
+        val (snapshot, jobToCancel) = synchronized(scanLock) {
+            val now = System.currentTimeMillis()
+            pruneFinishedScansLocked(now)
+            val sj = scans[scanId] ?: return null
+            if (sj.snapshot.status != ScanStatus.RUNNING) {
+                return sj.snapshot
+            }
+            val canceled = sj.snapshot.copy(
+                status = ScanStatus.CANCELED,
+                found = false,
+                audioResult = null,
+                attempt = null,
+                reason = "canceled",
+                error = null,
+            )
+            sj.snapshot = canceled
+            sj.finishedAt = now
+            if (activeScanId == scanId) activeScanId = null
+            pruneFinishedScansLocked(now)
+            canceled to sj.job
+        }
+        jobToCancel?.cancel()
+        return snapshot
+    }
+
+    private fun buildInitialScanItems(): Pair<Int, List<ScanItem>> {
+        val r = registry
+        val ordered = line(r, Action.AUDIO_SOURCE)
+        val spotifyIdx = ordered.indexOf(SPOTIFY_SOURCE).let { if (it < 0) ordered.size else it }
+        val items = mutableListOf<ScanItem>()
+        var total = 0
+        ordered.forEachIndexed { rawIdx, id ->
+            if (id == SPOTIFY_SOURCE) return@forEachIndexed
+            val ext = r.find(id) ?: return@forEachIndexed
+            val aboveSpotify = rawIdx < spotifyIdx
+            when {
+                !ext.enabled -> {
+                    val why = ext.disabledReason?.let { "disabled: $it" } ?: "disabled"
+                    items += ScanItem(ext.id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = PlayAttempt.maskText(why))
+                }
+                !aboveSpotify -> {
+                    items += ScanItem(ext.id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = "below Spotify")
+                }
+                else -> {
+                    val rt = runtimes[ext.id]
+                    when {
+                        rt == null && started.isCompleted -> {
+                            items += ScanItem(ext.id, ext.name, state = "failed", outcome = Outcome.Bug().key, detail = "not running")
+                        }
+                        rt != null && !rt.provides(Hook.AUDIO_SOURCE) -> {}
+                        else -> {
+                            total++
+                            val st = if (rt != null && health.inactive(ext.id)) "probing" else "pending"
+                            items += ScanItem(ext.id, ext.name, state = st)
+                        }
+                    }
+                }
+            }
+        }
+        return total to items
+    }
+
+    private suspend fun runScanJob(
+        scanId: String,
+        track: TrackInfo,
+        priorJobs: List<Job>,
+        lookup: suspend (LookupObserver) -> AudioResult,
+    ) {
+        try {
+            if (priorJobs.isNotEmpty()) {
+                withTimeoutOrNull(CANCEL_JOIN_MS) {
+                    priorJobs.forEach { runCatching { it.join() } }
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            known.remove(track.id)
+            misses.forget(track.id)
+            val observer = object : LookupObserver {
+                override fun onClassified(total: Int, items: List<ScanItem>) {
+                    updateRunningScan(scanId) { it.copy(total = total, items = items) }
+                }
+
+                override fun onProbing(ids: Set<String>) {
+                    updateRunningScan(scanId) { snap ->
+                        snap.copy(items = snap.items.map { item -> if (item.id in ids) item.copy(state = "probing") else item })
+                    }
+                }
+
+                override fun onChecking(ids: Set<String>) {
+                    updateRunningScan(scanId) { snap ->
+                        snap.copy(items = snap.items.map { item -> if (item.id in ids) item.copy(state = "checking") else item })
+                    }
+                }
+
+                override fun onItemSettled(item: ScanItem, completed: Int) {
+                    updateRunningScan(scanId) { snap ->
+                        snap.copy(
+                            completed = completed.coerceAtMost(snap.total),
+                            items = snap.items.map { cur -> if (cur.id == item.id) item else cur },
+                        )
+                    }
+                }
+
+                override fun onCommit(
+                    winnerId: String?,
+                    finalItems: List<ScanItem>,
+                    total: Int,
+                    result: () -> AudioResult,
+                ): AudioResult? = synchronized(scanLock) {
+                    val sj = scans[scanId] ?: return null
+                    if (sj.snapshot.status != ScanStatus.RUNNING) return null
+                    val res = result()
+                    val attempt = attempts.find(res.attempt)
+                    val found = res.stream != null
+                    val now = System.currentTimeMillis()
+                    sj.snapshot = ScanSnapshot(
+                        scanId = scanId,
+                        trackId = track.id,
+                        status = ScanStatus.DONE,
+                        total = total,
+                        completed = total,
+                        items = finalItems,
+                        found = found,
+                        audioResult = if (found) res else null,
+                        attempt = attempt,
+                        reason = if (found) null else (res.reason ?: "not-found"),
+                        error = null,
+                    )
+                    sj.finishedAt = now
+                    if (activeScanId == scanId) activeScanId = null
+                    pruneFinishedScansLocked(now)
+                    res
+                }
+            }
+            lookup(observer)
+        } catch (e: CancellationException) {
+            markScanCanceled(scanId)
+            throw e
+        } catch (t: Throwable) {
+            val masked = (t.message ?: t.javaClass.simpleName).let(PlayAttempt::maskText)
+            RunnerLog.line("audio: scan $scanId failed: ${t.javaClass.simpleName}: $masked")
+            synchronized(scanLock) {
+                val sj = scans[scanId]
+                if (sj != null && sj.snapshot.status == ScanStatus.RUNNING) {
+                    val now = System.currentTimeMillis()
+                    sj.snapshot = sj.snapshot.copy(
+                        status = ScanStatus.DONE,
+                        found = false,
+                        audioResult = null,
+                        attempt = null,
+                        reason = "error",
+                        error = masked,
+                    )
+                    sj.finishedAt = now
+                    if (activeScanId == scanId) activeScanId = null
+                    pruneFinishedScansLocked(now)
+                }
+            }
+        }
+    }
+
+    private fun updateRunningScan(scanId: String, change: (ScanSnapshot) -> ScanSnapshot) {
+        synchronized(scanLock) {
+            val sj = scans[scanId] ?: return
+            if (sj.snapshot.status != ScanStatus.RUNNING) return
+            sj.snapshot = change(sj.snapshot)
+        }
+    }
+
+    private fun markScanCanceled(scanId: String) {
+        synchronized(scanLock) {
+            val sj = scans[scanId] ?: return
+            if (sj.snapshot.status != ScanStatus.RUNNING) return
+            val now = System.currentTimeMillis()
+            sj.snapshot = sj.snapshot.copy(
+                status = ScanStatus.CANCELED,
+                found = false,
+                audioResult = null,
+                attempt = null,
+                reason = "canceled",
+                error = null,
+            )
+            sj.finishedAt = now
+            if (activeScanId == scanId) activeScanId = null
+            pruneFinishedScansLocked(now)
+        }
+    }
+
+    private fun cancelActiveScanLocked(now: Long): Job? {
+        val prevId = activeScanId ?: return null
+        activeScanId = null
+        val prev = scans[prevId] ?: return null
+        if (prev.snapshot.status != ScanStatus.RUNNING) return null
+        prev.snapshot = prev.snapshot.copy(
+            status = ScanStatus.CANCELED,
+            found = false,
+            audioResult = null,
+            attempt = null,
+            reason = "canceled",
+            error = null,
+        )
+        prev.finishedAt = now
+        return prev.job
+    }
+
+    private fun pruneFinishedScansLocked(now: Long) {
+        val it = scans.entries.iterator()
+        while (it.hasNext()) {
+            val sj = it.next().value
+            if (sj.snapshot.status != ScanStatus.RUNNING && now - sj.finishedAt > SCAN_TTL_MS) {
+                it.remove()
+            }
+        }
+        val finished = scans.entries.filter { it.value.snapshot.status != ScanStatus.RUNNING }
+        if (finished.size > MAX_FINISHED_SCANS) {
+            finished.sortedBy { it.value.finishedAt }
+                .take(finished.size - MAX_FINISHED_SCANS)
+                .forEach { scans.remove(it.key) }
+        }
+    }
+
+    private suspend fun cancelPrior(trackId: String, cancelActiveScan: Boolean) {
+        val jobs = mutableListOf<Job>()
+        asking.remove(trackId)?.let { jobs += it }
+        if (cancelActiveScan) {
+            synchronized(scanLock) {
+                cancelActiveScanLocked(System.currentTimeMillis())
+            }?.let { jobs += it }
+        }
+        if (jobs.isEmpty()) return
+        jobs.forEach { it.cancel() }
+        withTimeoutOrNull(CANCEL_JOIN_MS) {
+            jobs.forEach { runCatching { it.join() } }
+        }
+    }
+
+    private suspend fun executeAudioLookup(
+        track: TrackInfo,
+        accept: Accept,
+        opts: LookupOptions,
+        observer: LookupObserver,
+    ): AudioResult {
+        if (opts.recordMiss && misses.skips(track.id, opts.ahead)) {
+            RunnerLog.line("audio: ${track.title}${if (opts.ahead) " (ahead)" else ""} not asked again: no extension had it under a minute ago")
+            return observer.onCommit(null, emptyList(), 0) {
+                val attempt = attempts.record(track.id, track.title, opts.ahead) {
+                    it.copy(fallback = "Spotify: no extension had it under a minute ago, not asked again")
+                }
+                AudioResult(null, attempt, "missed-lately")
+            } ?: AudioResult(null, -1, "canceled")
         }
         if (!started.isCompleted) {
             val t0 = System.currentTimeMillis()
             val loaded = withTimeoutOrNull(START_AUDIO_MS) { started.await() } != null
             RunnerLog.line("audio: extensions not loaded yet, waited ${System.currentTimeMillis() - t0} ms${if (loaded) "" else " (still loading)"}")
         }
-        val input = AudioQuery.toJson(withIsrc(track), ahead)
-        probeStale(Hook.AUDIO_SOURCE)
-        val skipped = mutableListOf<PlayAttempt.Ask>()
-        registry.extensions.filter { it.enabled && health.inactive(it.id) && runtimes[it.id]?.provides(Hook.AUDIO_SOURCE) == true }
-            .forEach {
-                val why = "inactive: ${health.last(it.id)?.detail ?: "no detail"}"
-                RunnerLog.line("audio: ${it.id} skipped ($why)")
-                skipped += PlayAttempt.Ask(it.id, Outcome.Skipped().key, 0, why)
-            }
-        val asked = available(Hook.AUDIO_SOURCE, skipped)
-        if (asked.isEmpty()) {
-            attempts.update(attempt) { it.copy(asked = skipped.toList(), fallback = "Spotify: no source to ask") }
-            val spotifyFirst = sourceLine().firstOrNull { it == SPOTIFY_SOURCE || registry.find(it)?.enabled == true } == SPOTIFY_SOURCE &&
-                registry.extensions.any { it.enabled && runtimes[it.id]?.provides(Hook.AUDIO_SOURCE) == true }
-            return AudioResult(null, attempt, if (spotifyFirst) "spotify-first" else "no-source")
+        currentCoroutineContext().ensureActive()
+
+        val r = registry
+        val ordered = line(r, Action.AUDIO_SOURCE)
+        val spotifyIdx = ordered.indexOf(SPOTIFY_SOURCE).let { if (it < 0) ordered.size else it }
+        data class Entry(val orderIndex: Int, val ext: InstalledExtension, val aboveSpotify: Boolean)
+        val entries = mutableListOf<Entry>()
+        ordered.forEachIndexed { rawIdx, id ->
+            if (id == SPOTIFY_SOURCE) return@forEachIndexed
+            val ext = r.find(id) ?: return@forEachIndexed
+            entries += Entry(entries.size, ext, rawIdx < spotifyIdx)
         }
-        val label = "${track.title}${if (ahead) " (ahead)" else ""}"
-        RunnerLog.line("audio: asked ${asked.joinToString { it.first }} for $label")
+
+        val preAsks = ConcurrentHashMap<String, PlayAttempt.Ask>()
+        val itemMap = ConcurrentHashMap<String, ScanItem>()
+        val candidates = mutableListOf<Pair<InstalledExtension, ExtensionRuntime>>()
+
+        for (e in entries) {
+            val ext = e.ext
+            when {
+                !ext.enabled -> {
+                    val why = ext.disabledReason?.let { "disabled: $it" } ?: "disabled"
+                    preAsks[ext.id] = PlayAttempt.Ask(ext.id, Outcome.Skipped().key, 0, skippedReason = why)
+                    itemMap[ext.id] = ScanItem(ext.id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = PlayAttempt.maskText(why))
+                }
+                !e.aboveSpotify -> {
+                    preAsks[ext.id] = PlayAttempt.Ask(ext.id, Outcome.Skipped().key, 0, skippedReason = "below Spotify")
+                    itemMap[ext.id] = ScanItem(ext.id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = "below Spotify")
+                }
+                else -> {
+                    val rt = runtimes[ext.id]
+                    when {
+                        rt == null && !started.isCompleted -> {
+                            preAsks[ext.id] = PlayAttempt.Ask(ext.id, Outcome.Skipped().key, 0, skippedReason = "still starting")
+                            itemMap[ext.id] = ScanItem(ext.id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = "still starting")
+                        }
+                        rt == null -> {
+                            preAsks[ext.id] = PlayAttempt.Ask(ext.id, Outcome.Bug().key, 0, detail = "not running")
+                            itemMap[ext.id] = ScanItem(ext.id, ext.name, state = "failed", outcome = Outcome.Bug().key, detail = "not running")
+                        }
+                        rt.provides(Hook.AUDIO_SOURCE) -> {
+                            candidates += ext to rt
+                            itemMap[ext.id] = ScanItem(ext.id, ext.name, state = "pending")
+                        }
+                    }
+                }
+            }
+        }
+
+        fun orderedItems(): List<ScanItem> = entries.mapNotNull { itemMap[it.ext.id] }
+
+        if (candidates.isEmpty()) {
+            val allAsks = entries.mapNotNull { preAsks[it.ext.id] }
+            val reason = noSourceReason(allAsks)
+            return observer.onCommit(null, orderedItems(), 0) {
+                val attempt = attempts.record(track.id, track.title, opts.ahead) {
+                    it.copy(asked = allAsks, fallback = "Spotify: no source to ask")
+                }
+                AudioResult(null, attempt, reason)
+            } ?: AudioResult(null, -1, "canceled")
+        }
+
+        observer.onClassified(candidates.size, orderedItems())
+
+        if (opts.reprobeInactive) {
+            val inactiveOnes = candidates.filter { (ext, _) -> health.inactive(ext.id) }
+            if (inactiveOnes.isNotEmpty()) {
+                val probingIds = inactiveOnes.map { it.first.id }.toSet()
+                inactiveOnes.forEach { (ext, _) -> itemMap[ext.id] = ScanItem(ext.id, ext.name, state = "probing") }
+                observer.onProbing(probingIds)
+                withTimeoutOrNull(STATUS_MS + 500) {
+                    coroutineScope {
+                        inactiveOnes.map { (ext, rt) -> async { forceProbe(ext.id, rt) } }.forEach { it.await() }
+                    }
+                }
+            }
+        } else {
+            probeStale(Hook.AUDIO_SOURCE)
+        }
+        currentCoroutineContext().ensureActive()
+
+        val completed = AtomicInteger(0)
+        val toAsk = mutableListOf<Pair<InstalledExtension, ExtensionRuntime>>()
+        for (c in candidates) {
+            val (ext, _) = c
+            val id = ext.id
+            if (health.inactive(id)) {
+                val detail = health.last(id)?.detail
+                val why = "inactive: ${detail ?: "no detail"}"
+                RunnerLog.line("audio: $id skipped ($why)")
+                preAsks[id] = PlayAttempt.Ask(id, Outcome.Skipped().key, 0, skippedReason = why)
+                val item = ScanItem(id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = PlayAttempt.maskText(why))
+                itemMap[id] = item
+                observer.onItemSettled(item, completed.incrementAndGet())
+                continue
+            }
+            if (!opts.bypassCooldown) {
+                val cd = cooldown.reason(id)
+                if (cd != null) {
+                    val why = "set aside: $cd"
+                    RunnerLog.line("audio: $id skipped ($why)")
+                    preAsks[id] = PlayAttempt.Ask(id, Outcome.Skipped().key, 0, skippedReason = why)
+                    val item = ScanItem(id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = PlayAttempt.maskText(why))
+                    itemMap[id] = item
+                    observer.onItemSettled(item, completed.incrementAndGet())
+                    continue
+                }
+            }
+            toAsk += c
+        }
+
+        if (toAsk.isEmpty()) {
+            val allAsks = entries.mapNotNull { preAsks[it.ext.id] }
+            val reason = noSourceReason(allAsks)
+            return observer.onCommit(null, orderedItems(), candidates.size) {
+                val attempt = attempts.record(track.id, track.title, opts.ahead) {
+                    it.copy(asked = allAsks, fallback = "Spotify: no source to ask")
+                }
+                AudioResult(null, attempt, reason)
+            } ?: AudioResult(null, -1, "canceled")
+        }
+
+        val checkingIds = toAsk.map { it.first.id }.toSet()
+        toAsk.forEach { (ext, _) -> itemMap[ext.id] = ScanItem(ext.id, ext.name, state = "checking") }
+        observer.onChecking(checkingIds)
+
+        val input = AudioQuery.toJson(withIsrc(track), opts.ahead)
+        val label = "${track.title}${if (opts.ahead) " (ahead)" else ""}${opts.labelSuffix}"
+        RunnerLog.line("audio: asked ${toAsk.joinToString { it.first.id }} for $label")
         val t0 = System.currentTimeMillis()
         val answers = ConcurrentHashMap<String, PlayAttempt.Ask>()
         val unplayable = ConcurrentHashMap.newKeySet<String>()
-        val found = firstInOrder(asked) { (id, rt) ->
-            val a = ask(id, rt, Hook.AUDIO_SOURCE, input, timeoutMs, AudioStream::parse)
+        val found = firstInOrderWithin(toAsk, opts.graceMs) { (ext, rt) ->
+            val id = ext.id
+            val a = ask(id, rt, Hook.AUDIO_SOURCE, input, opts.timeoutMs, AudioStream::parse)
             val refusal = a.value?.let(accept::refusal)
             if (refusal != null) {
                 unplayable += id
                 log(id, "audio for ${track.title} passed over: $refusal")
             }
-            answers[id] = PlayAttempt.Ask(id, if (refusal != null) Outcome.Skipped().key else a.outcome.key, a.ms, detail = refusal ?: a.outcome.detail)
-            a.value?.takeIf { refusal == null }
+            val outcomeKey = if (refusal != null) Outcome.Skipped().key else a.outcome.key
+            val detail = refusal ?: detailOf(a.outcome)
+            answers[id] = PlayAttempt.Ask(id, outcomeKey, a.ms, detail = detail)
+            val playable = a.value?.takeIf { refusal == null }
+            val state = when {
+                playable != null -> "ok"
+                refusal != null || a.outcome is Outcome.Skipped -> "skipped"
+                else -> "failed"
+            }
+            val item = ScanItem(
+                id = id,
+                name = ext.name,
+                state = state,
+                outcome = outcomeKey,
+                detail = detail?.let(PlayAttempt::maskText),
+                ms = a.ms,
+                format = playable?.let { it.qualityLabel() ?: Accept.formatOf(it) },
+                chosen = false,
+            )
+            itemMap[id] = item
+            observer.onItemSettled(item, completed.incrementAndGet())
+            playable
         }
+        currentCoroutineContext().ensureActive()
+
         val ms = System.currentTimeMillis() - t0
-        val all = skipped + asked.map { (id, _) -> answers[id] ?: PlayAttempt.Ask(id, Outcome.Skipped().key, ms, "not needed: a source above answered") }
-        if (found == null) {
-            RunnerLog.line("audio: no extension had $label ($ms ms)"); misses.record(track.id, ahead)
-            attempts.update(attempt) { it.copy(asked = all, fallback = "Spotify: no extension had it") }
-            return AudioResult(null, attempt, if (unplayable.isNotEmpty()) "not-playable" else "not-found")
+        toAsk.forEach { (ext, _) ->
+            val id = ext.id
+            if (!answers.containsKey(id)) {
+                val why = "not needed: another source answered first"
+                answers[id] = PlayAttempt.Ask(id, Outcome.Skipped().key, ms, skippedReason = why)
+                itemMap[id] = ScanItem(id, ext.name, state = "skipped", outcome = Outcome.Skipped().key, detail = why, ms = ms)
+            }
         }
-        misses.forget(track.id)
-        val (c, a) = found
-        log(c.first, "audio for ${track.title} ($ms ms)")
-        attempts.update(attempt) { it.copy(asked = all, chosen = c.first, announced = a.qualityLabel(), sourceQuality = qualityLine(c.first)) }
-        return AudioResult(a.copy(providerId = c.first), attempt)
+        val allAsks = entries.mapNotNull { preAsks[it.ext.id] ?: answers[it.ext.id] }
+        if (found == null) {
+            RunnerLog.line("audio: no extension had $label ($ms ms)")
+            val reason = if (unplayable.isNotEmpty()) "not-playable" else "not-found"
+            return observer.onCommit(null, orderedItems(), candidates.size) {
+                if (opts.recordMiss) misses.record(track.id, opts.ahead)
+                val attempt = attempts.record(track.id, track.title, opts.ahead) {
+                    it.copy(asked = allAsks, fallback = "Spotify: no extension had it")
+                }
+                AudioResult(null, attempt, reason)
+            } ?: AudioResult(null, -1, "canceled")
+        }
+        val (winner, stream) = found
+        val winId = winner.first.id
+        itemMap[winId] = itemMap[winId]?.copy(chosen = true) ?: ScanItem(
+            id = winId,
+            name = winner.first.name,
+            state = "ok",
+            outcome = Outcome.Found.key,
+            ms = ms,
+            format = stream.qualityLabel() ?: Accept.formatOf(stream),
+            chosen = true,
+        )
+        return observer.onCommit(winId, orderedItems(), candidates.size) {
+            misses.forget(track.id)
+            log(winId, "audio for ${track.title} ($ms ms${opts.labelSuffix})")
+            val attempt = attempts.record(track.id, track.title, opts.ahead) {
+                it.copy(asked = allAsks, chosen = winId, announced = stream.qualityLabel(), sourceQuality = qualityLine(winId))
+            }
+            val resolved = stream.copy(providerId = winId)
+            val kept = Known(resolved, attempt).also { known[track.id] = it }
+            AudioResult(resolved, attempt, expiresAt = kept.expiresAt)
+        } ?: AudioResult(null, -1, "canceled")
+    }
+
+    private fun noSourceReason(asks: List<PlayAttempt.Ask>): String = when {
+        asks.any { it.skippedReason?.startsWith("inactive:") == true } -> "inactive"
+        asks.any { it.skippedReason?.startsWith("set aside:") == true } -> "set-aside"
+        asks.any { it.skippedReason == "still starting" } -> "starting"
+        asks.any { it.outcome == Outcome.Bug().key } -> "not-available"
+        asks.any { it.skippedReason == "below Spotify" } -> "spotify-first"
+        else -> "no-source"
+    }
+
+    private fun detailOf(outcome: Outcome): String? = when (outcome) {
+        is Outcome.QualityUnavailable -> listOfNotNull(
+            outcome.detail?.trim()?.takeIf { it.isNotEmpty() },
+            outcome.available.takeIf { it.isNotEmpty() }?.joinToString(", "),
+        ).joinToString(" · ").takeIf { it.isNotEmpty() }?.let(PlayAttempt::maskText)
+        else -> outcome.detail?.trim()?.takeIf { it.isNotEmpty() }?.let(PlayAttempt::maskText)
     }
 
     /**
      * [track]'s audio from the audio source [id] alone, whatever the order: the one picked in the
      * source picker, asked while the song goes on where it plays; one [PlayAttempt] of its own.
+     * Waits for startup, cancels prior lookups/scans, force re-probes if inactive, and bypasses cooldown.
      */
     suspend fun audioFrom(id: String, track: TrackInfo, accept: Accept): AudioResult {
-        val rt = runtimes[id]?.takeIf { registry.find(id)?.enabled == true && it.provides(Hook.AUDIO_SOURCE) && !health.inactive(id) }
-        val attempt = attempts.start(track.id, track.title)
+        cancelPrior(track.id, cancelActiveScan = true)
+        if (!started.isCompleted) {
+            val t0 = System.currentTimeMillis()
+            val loaded = withTimeoutOrNull(START_AUDIO_MS) { started.await() } != null
+            RunnerLog.line("audio: extensions not loaded yet for $id, waited ${System.currentTimeMillis() - t0} ms${if (loaded) "" else " (still loading)"}")
+        }
+        currentCoroutineContext().ensureActive()
+        val ext = registry.find(id)
+        val rt = runtimes[id]?.takeIf { ext?.enabled == true && it.provides(Hook.AUDIO_SOURCE) }
         val picked = "picked in the player for this session"
         if (rt == null) {
-            attempts.update(attempt) { it.copy(asked = listOf(PlayAttempt.Ask(id, Outcome.Skipped().key, 0, "not a running audio source")), fallback = "the song goes on where it played") }
-            return AudioResult(null, attempt, "not-available")
+            val why = when {
+                ext != null && !ext.enabled -> ext.disabledReason?.let { "disabled: $it" } ?: "disabled"
+                !started.isCompleted -> "still starting"
+                else -> "not a running audio source"
+            }
+            val attempt = attempts.record(track.id, track.title) {
+                it.copy(
+                    asked = listOf(PlayAttempt.Ask(id, Outcome.Skipped().key, 0, skippedReason = why)),
+                    fallback = "the song goes on where it played",
+                )
+            }
+            return AudioResult(null, attempt, if (!started.isCompleted) "starting" else "not-available")
         }
-        cooldown.reason(id)?.let { why ->
-            attempts.update(attempt) { it.copy(asked = listOf(PlayAttempt.Ask(id, Outcome.Skipped().key, 0, "set aside: $why")), fallback = "the song goes on where it played") }
-            return AudioResult(null, attempt, "set-aside")
+        if (health.inactive(id)) {
+            withTimeoutOrNull(STATUS_MS + 500) { forceProbe(id, rt) }
+            currentCoroutineContext().ensureActive()
+            if (health.inactive(id)) {
+                val why = "inactive: ${health.last(id)?.detail ?: "no detail"}"
+                val attempt = attempts.record(track.id, track.title) {
+                    it.copy(
+                        asked = listOf(PlayAttempt.Ask(id, Outcome.Skipped().key, 0, skippedReason = why)),
+                        fallback = "the song goes on where it played",
+                    )
+                }
+                return AudioResult(null, attempt, "inactive")
+            }
         }
         val a = ask(id, rt, Hook.AUDIO_SOURCE, AudioQuery.toJson(withIsrc(track), false), AUDIO_MS, AudioStream::parse)
         val refusal = a.value?.let(accept::refusal)
-        val asked = listOf(PlayAttempt.Ask(id, if (refusal != null) Outcome.Skipped().key else a.outcome.key, a.ms,
-            detail = listOfNotNull(picked, refusal ?: a.outcome.detail).joinToString("; ")))
+        val asked = listOf(
+            PlayAttempt.Ask(
+                id,
+                if (refusal != null) Outcome.Skipped().key else a.outcome.key,
+                a.ms,
+                detail = listOfNotNull(picked, refusal ?: detailOf(a.outcome)).joinToString("; "),
+            ),
+        )
         val found = a.value?.takeIf { refusal == null } ?: run {
             RunnerLog.line("audio: $id had no ${track.title} (${a.ms} ms), it goes on where it played")
-            attempts.update(attempt) { it.copy(asked = asked, fallback = "the song goes on where it played") }
+            val attempt = attempts.record(track.id, track.title) {
+                it.copy(asked = asked, fallback = "the song goes on where it played")
+            }
             return AudioResult(null, attempt, if (refusal != null) "not-playable" else "not-found")
         }
         misses.forget(track.id)
         log(id, "audio for ${track.title} (${a.ms} ms, picked in the player)")
-        attempts.update(attempt) { it.copy(asked = asked, chosen = id, announced = found.qualityLabel(), sourceQuality = qualityLine(id)) }
+        val attempt = attempts.record(track.id, track.title) {
+            it.copy(asked = asked, chosen = id, announced = found.qualityLabel(), sourceQuality = qualityLine(id))
+        }
         val stream = found.copy(providerId = id)
         val kept = Known(stream, attempt).also { known[track.id] = it }
         return AudioResult(stream, attempt, expiresAt = kept.expiresAt)
     }
 
-    /** Notes what the player did with [trackId]'s latest attempt (its address opened, its format, an error). */
-    fun noteAttempt(trackId: String?, change: (PlayAttempt) -> PlayAttempt) {
-        if (!trackId.isNullOrBlank()) runCatching { attempts.updateLatest(trackId, change) }
+    /** Notes what the player did with [trackId]'s latest attempt (or with [attemptId] when given). */
+    fun noteAttempt(trackId: String?, attemptId: Long? = null, change: (PlayAttempt) -> PlayAttempt) {
+        if (trackId.isNullOrBlank()) return
+        runCatching {
+            if (attemptId != null) {
+                attempts.update(attemptId) { a -> if (a.trackId == trackId) change(a) else a }
+            } else {
+                attempts.updateLatestAny(trackId, change)
+            }
+        }
     }
 
     /**
@@ -557,15 +1230,35 @@ class Runner(
         return isrcs[track.id]?.let { track.copy(isrc = it) } ?: track
     }
 
-    /** The first non-null answer in [candidates]' order, all asked at once; the ones behind it are cancelled. */
-    private suspend fun <C, R : Any> firstInOrder(candidates: List<C>, ask: suspend (C) -> R?): Pair<C, R>? = coroutineScope {
-        val asked = candidates.map { c -> c to async { answer { ask(c) } } }
-        for ((c, job) in asked) {
-            val r = job.await() ?: continue
-            asked.forEach { it.second.cancel() }
-            return@coroutineScope c to r
+    /**
+     * The first non-null answer in [candidates]' order, but a slow candidate does not hold back one
+     * below it that already answered for longer than [graceMs]: once any answer is in, the ones
+     * above it still asking get that long, then the highest answer in hand wins (the rest are
+     * cancelled). With every candidate above it done, the answer is taken at once.
+     */
+    internal suspend fun <C, R : Any> firstInOrderWithin(
+        candidates: List<C>,
+        graceMs: Long = AUDIO_GRACE_MS,
+        ask: suspend (C) -> R?,
+    ): Pair<C, R>? = coroutineScope {
+        val asked = candidates.map { c -> async { answer { ask(c) } } }
+        val done = BooleanArray(asked.size)
+        val results = arrayOfNulls<Any>(asked.size)
+        suspend fun awaitOne() = select<Unit> {
+            asked.forEachIndexed { i, d -> if (!done[i]) d.onAwait { done[i] = true; results[i] = it } }
         }
-        null
+        fun best() = results.indices.firstOrNull { results[it] != null }
+        fun settled() = best()?.let { b -> (0 until b).all { done[it] } } == true
+        try {
+            while (best() == null && done.any { !it }) awaitOne()
+            if (best() == null) return@coroutineScope null
+            if (!settled()) withTimeoutOrNull(graceMs) { while (!settled()) awaitOne() }
+            val b = best()!!
+            @Suppress("UNCHECKED_CAST")
+            candidates[b] to results[b] as R
+        } finally {
+            asked.forEach { it.cancel() }
+        }
     }
 
     private suspend fun <R> answer(block: suspend () -> R?): R? = try {
@@ -577,14 +1270,6 @@ class Runner(
     }
 
     // ── How a source call ended ──
-
-    private fun available(hook: Hook, skipped: MutableList<PlayAttempt.Ask>? = null): List<Pair<String, ExtensionRuntime>> =
-        providing(hook).filter { (id, _) ->
-            val why = cooldown.reason(id) ?: return@filter true
-            RunnerLog.line("${hook.key}: $id skipped (set aside: $why)")
-            skipped?.add(PlayAttempt.Ask(id, Outcome.Skipped().key, 0, "set aside: $why"))
-            false
-        }
 
     private class Answer<T>(val value: T?, val outcome: Outcome, val ms: Long)
 
@@ -664,12 +1349,22 @@ class Runner(
 
     private fun probeAll() = runtimes.forEach { (id, rt) -> scope.launch { probe(id, rt) } }
 
+    /** Re-probes [id]'s `status` immediately, ignoring staleness (used when manual scan or pick retries inactive sources). */
+    private suspend fun forceProbe(id: String, rt: ExtensionRuntime) {
+        probing[id]?.join()
+        if (runtimes[id] !== rt) return
+        probe(id, rt)
+    }
+
     private suspend fun probeStale(hook: Hook) {
         val due = registry.extensions.mapNotNull { e ->
             runtimes[e.id]?.takeIf { e.enabled && it.provides(hook) && health.last(e.id) != null && health.stale(e.id, STATUS_EVERY_MS) }?.let { e.id to it }
         }
         if (due.isEmpty()) return
-        withTimeoutOrNull(STATUS_MS + 500) { coroutineScope { due.map { (id, rt) -> async { probe(id, rt) } }.forEach { it.await() } } }
+        val (wait, behind) = due.partition { (id, _) -> health.inactive(id) }
+        behind.forEach { (id, rt) -> scope.launch { probe(id, rt) } }
+        if (wait.isEmpty()) return
+        withTimeoutOrNull(STATUS_MS + 500) { coroutineScope { wait.map { (id, rt) -> async { probe(id, rt) } }.forEach { it.await() } } }
     }
 
     private suspend fun recheckAfterEvent(id: String, rt: ExtensionRuntime) {
@@ -704,7 +1399,7 @@ class Runner(
         if (!e.enabled) return
         if (runtimes.containsKey(e.id)) { if (runningSha[e.id] == e.sha256) return else stop(e.id) }
         val p = pkg(e.id) ?: return disable(e.id, "its package is missing")
-        if (p.sha256 != e.sha256) return disable(e.id, "its package changed on the phone")
+        if (p.sha256 != e.sha256) return disable(e.id, "its package changed on this PC")
         updates.blocked(e.id, e.sha256)?.let { return disable(e.id, "blocked by Myspoti: ${it.reason.ifBlank { "no reason given" }}") }
         if (Grants.refused(e, p.manifest).isNotEmpty()) return disable(e.id, "it waits for your OK on its page")
         var rt = ExtensionRuntime(p.manifest, p.script, host, e.granted)
