@@ -2,6 +2,12 @@
 
 Each release on GitHub shows its section below. The app shows it too when it offers the update. Every detail: [docs/CHANGELOG-full.md](docs/CHANGELOG-full.md).
 
+## 2.4.1-hangul.6
+
+- PC extension runner manual audio scan parity: asynchronous manual scan endpoints, a 1.5 s grace window, `latestAny` attempt lookup, and atomic `record`/`find`/`remove`/`updateLatestAny` helpers in shared `PlayAttempts`
+- PC extension runner encrypted stream relay: loopback `PatternedBlowfish` decryption relay at `/v1/media/{token}`, `accept.manifestCodecs` rejection gating, and redacted `FileTransform.toString()` with key/IV buffer zeroing in the shared engine
+- Publishes `extensions-pc-2.4.1-hangul.6.jar` alongside `Myspoti-Hangul-2.4.1-hangul.6.apk`
+
 ## 2.4.1-hangul.5
 
 - Manual extension audio scan and unconnected-reason sheet: check audio-source extensions in one pass from the player, see why an extension did not connect across 24 classified reasons, and act right away with shortcut buttons (Extension settings, Change order, Turn off Data Saver)

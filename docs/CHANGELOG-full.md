@@ -2,6 +2,12 @@
 
 Every change, release by release. The short version is in [CHANGELOG.md](../CHANGELOG.md), which the app and the GitHub releases show.
 
+## 2.4.1-hangul.6
+
+- **PC extension runner manual audio scan parity (`36956876`)**: asynchronous manual audio scan (`AudioScan`, `Runner`, `Api`) with a 1.5 s grace window and `latestAny` lookup, plus shared `PlayAttempts` helpers (`record`, `find`, `remove`, `updateLatestAny`) in `:extensions`.
+- **PC extension runner `PatternedBlowfish` relay and `manifestCodecs` gating (`d1253c50`)**: loopback decrypting media relay (`MediaRelay`, `/v1/media/{token}`) and `accept.manifestCodecs` refusal gating in `:extensions-pc`, plus redacted `FileTransform.toString()` and raw-byte `PatternedBlowfish.open` with key/IV buffer zeroing in `:extensions`.
+- **Release artifacts**: publishes `extensions-pc-2.4.1-hangul.6.jar` alongside `Myspoti-Hangul-2.4.1-hangul.6.apk` and `SHA256SUMS.txt`.
+
 ## 2.4.1-hangul.5
 
 - **Manual extension audio scan and unconnected-reason sheet**: manual batch scanning across audio-source extensions (`ExtensionScan`, `Extensions`, `ExtensionAudio`) with 24 classified unconnected reasons and live status updates in the expanded "Why this source?" sheet (`WhySourceSheet`).
