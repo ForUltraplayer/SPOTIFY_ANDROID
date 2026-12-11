@@ -31,6 +31,8 @@ object RunnerLog {
         ready = true
         System.out.flush()
     }
+
+    @Synchronized internal fun bufferedLines(): List<String> = waiting.toList()
 }
 
 /** This build's Myspoti version (written at build time), or "unknown". */

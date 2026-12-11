@@ -68,5 +68,19 @@ class PatternedBlowfishTest {
             catch (_: IllegalArgumentException) {}
         }
     }
+
+    @Test fun toStringRedactsKeyAndIv() {
+        val secretKey = "0123456789abcdef0123456789abcdef"
+        val secretIv = "fedcba9876543210"
+        val spec = FileTransform(secretKey, secretIv, 2048, 3, 0)
+        assertEquals("FileTransform(redacted)", spec.toString())
+        assertFalse(spec.toString().contains(secretKey))
+        assertFalse(spec.toString().contains(secretIv))
+        val stream = AudioStream("https://media.example.com/a.bin", emptyMap(), "audio/flac", 1000L, transform = spec)
+        assertFalse(stream.toString().contains(secretKey))
+        assertFalse(stream.toString().contains(secretIv))
+        assertTrue(stream.toString().contains("FileTransform(redacted)"))
+    }
+
     private fun hex(s: String) = s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 }

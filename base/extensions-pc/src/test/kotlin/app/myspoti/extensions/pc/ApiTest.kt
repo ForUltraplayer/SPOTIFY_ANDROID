@@ -3,10 +3,20 @@
 package app.myspoti.extensions.pc
 
 import app.myspoti.extensions.Discovery
+import app.myspoti.extensions.ExtensionMediaHttp
 import app.myspoti.extensions.ExtensionPackage
+import app.myspoti.extensions.FileTransform
 import app.myspoti.extensions.GitHub
 import app.myspoti.extensions.HttpRequest as ExtHttpRequest
 import app.myspoti.extensions.HttpResponse as ExtHttpResponse
+import okhttp3.Protocol
+import okhttp3.Response as OkResponse
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -51,6 +61,10 @@ class ApiTest {
      */
     private val served = ConcurrentHashMap<String, ByteArray>()
     private val sendHandler = AtomicReference<(ExtHttpRequest, String) -> ExtHttpResponse>({ _, _ -> throw IllegalStateException("no network in tests") })
+    private val mediaTransport = AtomicReference<ExtensionMediaHttp.Transport>(ExtensionMediaHttp.Transport { _, _ ->
+        throw IllegalStateException("no media transport in tests")
+    })
+    private val mediaClock = AtomicReference<() -> Long>({ System.currentTimeMillis() })
     private val fetcher = Fetcher { url, _, _, _ ->
         val at = url.replace(Regex("[?&]t=\\d+$"), "")
         served[at]?.let { Fetched(200, it, null, url) } ?: Fetched(404, null, null, url)
@@ -61,6 +75,7 @@ class ApiTest {
     private lateinit var windows: File
     private var authCommand: List<String>? = null
     private lateinit var runner: Runner
+    private lateinit var mediaRelay: MediaRelay
     private lateinit var api: Api
     private var port = 0
 
@@ -81,7 +96,11 @@ class ApiTest {
     private fun open() {
         runner = Runner(data, "2.3.0", fetcher, send = { r, ua -> sendHandler.get().invoke(r, ua) }, autoUpdate = false, authCommand = authCommand)
         runner.init()
-        api = Api(runner, token, "0.7.11")
+        mediaRelay = MediaRelay(
+            http = ExtensionMediaHttp(ExtensionMediaHttp.Transport { req, timeoutMs -> mediaTransport.get().execute(req, timeoutMs) }),
+            clock = { mediaClock.get().invoke() },
+        )
+        api = Api(runner, token, "0.7.11", mediaRelay = mediaRelay)
         port = api.start(0)
     }
 
@@ -1126,5 +1145,412 @@ class ApiTest {
         assertFalse(ext["enabled"]!!.jsonPrimitive.boolean)
         assertEquals("its package changed on this PC", ext.str("disabledReason"))
         assertFalse(ext.str("disabledReason").contains("phone"))
+    }
+
+    // ── PatternedBlowfish media relay & accept.transform ──
+
+    private fun hexBytes(s: String) = ByteArray(s.length / 2) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    private fun encryptBlowfish(plain: ByteArray, keyHex: String, ivHex: String, segmentBytes: Int = 2048, every: Int = 3, offset: Int = 0): ByteArray {
+        val out = plain.copyOf()
+        val cipher = Cipher.getInstance("Blowfish/CBC/NoPadding")
+        val key = SecretKeySpec(hexBytes(keyHex), "Blowfish")
+        val iv = IvParameterSpec(hexBytes(ivHex))
+        var pos = 0
+        var idx = 0
+        while (pos + segmentBytes <= plain.size) {
+            if (idx % every == offset) {
+                cipher.init(Cipher.ENCRYPT_MODE, key, iv)
+                cipher.doFinal(plain, pos, segmentBytes).copyInto(out, pos)
+            }
+            pos += segmentBytes
+            idx++
+        }
+        return out
+    }
+
+    private fun mediaRequest(method: String, path: String, key: String? = token, range: String? = null): HttpResponse<ByteArray> {
+        val b = HttpRequest.newBuilder(URI("http://127.0.0.1:$port$path"))
+            .method(method, HttpRequest.BodyPublishers.noBody())
+        key?.let { b.header("X-Hangul-Token", it) }
+        range?.let { b.header("Range", it) }
+        return client.send(b.build(), HttpResponse.BodyHandlers.ofByteArray())
+    }
+
+    private fun configureEncryptedMediaUpstream(encrypted: ByteArray, contentType: String = "application/octet-stream") {
+        mediaTransport.set(ExtensionMediaHttp.Transport { req, _ ->
+            if (req.method == "HEAD") {
+                return@Transport OkResponse.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", contentType)
+                    .header("Content-Length", encrypted.size.toString())
+                    .header("Accept-Ranges", "bytes")
+                    .body(ByteArray(0).toResponseBody())
+                    .build()
+            }
+            val range = req.header("Range")
+            if (range == null) {
+                return@Transport OkResponse.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", contentType)
+                    .header("Content-Length", encrypted.size.toString())
+                    .header("Accept-Ranges", "bytes")
+                    .body(encrypted.toResponseBody())
+                    .build()
+            }
+            val m = Regex("""^bytes=(\d+)-(\d*)$""").matchEntire(range)!!
+            val start = m.groupValues[1].toLong()
+            if (start >= encrypted.size) {
+                return@Transport OkResponse.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(416)
+                    .message("Range Not Satisfiable")
+                    .header("Content-Range", "bytes */${encrypted.size}")
+                    .body(ByteArray(0).toResponseBody())
+                    .build()
+            }
+            val reqEnd = m.groupValues[2].takeIf { it.isNotEmpty() }?.toLong() ?: (encrypted.size - 1L)
+            val end = minOf(reqEnd, encrypted.size - 1L)
+            val slice = encrypted.copyOfRange(start.toInt(), end.toInt() + 1)
+            OkResponse.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(206)
+                .message("Partial Content")
+                .header("Content-Type", contentType)
+                .header("Content-Range", "bytes $start-$end/${encrypted.size}")
+                .header("Content-Length", slice.size.toString())
+                .header("Accept-Ranges", "bytes")
+                .body(slice.toResponseBody())
+                .build()
+        })
+    }
+
+    @Test fun acceptTransformStreamsDecryptedMediaAndNeverLeaksKeyOrIv() {
+        val secretKey = "00112233445566778899aabbccddeeff"
+        val secretIv = "0001020304050607"
+        val plain = ByteArray(2048 * 8 + 117) { ((it * 29 + 5) and 0xff).toByte() }.also {
+            "fLaC".toByteArray(Charsets.US_ASCII).copyInto(it, 0)
+        }
+        configureEncryptedMediaUpstream(encryptBlowfish(plain, secretKey, secretIv))
+
+        val enc = install("transform")
+        val flac = install("flac")
+        order(enc, flac, "spotify")
+
+        // 1) Backward compatibility: explicit transform=false refuses encrypted stream.
+        val refused = audio("track70000000000000001", ""","accept":{"codecs":["flac","opus","mp3","vorbis"],"manifest":false,"transform":false}""")
+        assertEquals(flac, refused.str("extension"))
+        assertEquals("skipped", asked(refused).first().str("outcome"))
+        assertTrue(asked(refused).first().str("detail").contains("encrypted (transform)"))
+
+        // 2) accept.transform=true succeeds on /v1/audio, /v1/audio/again, /v1/audio/pick, and /v1/audio/scan.
+        val acceptJson = """{"codecs":["flac","opus","mp3","vorbis"],"manifest":false,"transform":true}"""
+        val fromAudio = audio("track70000000000000002", ""","accept":$acceptJson""")
+        val fromAgain = ok("POST", "/v1/audio/again", """{"track":${track("track70000000000000002")},"accept":$acceptJson}""")
+        val fromPick = ok("POST", "/v1/audio/pick", """{"track":${track("track70000000000000003")},"source":"$enc","accept":$acceptJson}""")
+        val scanInit = ok("POST", "/v1/audio/scan", """{"track":${track("track70000000000000004")},"accept":$acceptJson}""")
+        val fromScan = awaitScan(scanInit.str("scanId"))
+
+        val allResponses = listOf(fromAudio, fromAgain, fromPick, scanInit, fromScan)
+        val streams = listOf(
+            fromAudio["stream"]!!.jsonObject,
+            fromAgain["stream"]!!.jsonObject,
+            fromPick["stream"]!!.jsonObject,
+            fromScan["audio"]!!.jsonObject["stream"]!!.jsonObject,
+        )
+        val tokenRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
+        for (stream in streams) {
+            val mediaToken = stream.str("mediaToken")
+            assertTrue("invalid mediaToken: $mediaToken", tokenRegex.matches(mediaToken))
+            assertTrue(stream["transformed"]!!.jsonPrimitive.boolean)
+            assertFalse("url must be omitted", "url" in stream)
+            assertFalse("headers must be omitted", "headers" in stream)
+            assertFalse("keyHex must be omitted", "keyHex" in stream)
+            assertFalse("ivHex must be omitted", "ivHex" in stream)
+            assertFalse("transform must be omitted", "transform" in stream)
+        }
+
+        // 3) Stream decrypted audio over GET / HEAD /v1/media/{token}.
+        val mediaToken = streams.first().str("mediaToken")
+        val full = mediaRequest("GET", "/v1/media/$mediaToken")
+        assertEquals(200, full.statusCode())
+        assertEquals("audio/flac", full.headers().firstValue("Content-Type").orElse(null))
+        assertEquals("bytes", full.headers().firstValue("Accept-Ranges").orElse(null))
+        assertEquals("no-store", full.headers().firstValue("Cache-Control").orElse(null))
+        assertNotEquals("close", full.headers().firstValue("Connection").orElse("")?.lowercase())
+        assertEquals(sha256Hex(plain), sha256Hex(full.body()))
+
+        val probe = mediaRequest("GET", "/v1/media/$mediaToken", range = "bytes=0-0")
+        assertEquals(206, probe.statusCode())
+        assertEquals("bytes 0-0/${plain.size}", probe.headers().firstValue("Content-Range").orElse(null))
+        assertEquals(byteArrayOf('f'.code.toByte()).toList(), probe.body().toList())
+
+        val boundary = mediaRequest("GET", "/v1/media/$mediaToken", range = "bytes=6143-6144")
+        assertEquals(206, boundary.statusCode())
+        assertEquals("bytes 6143-6144/${plain.size}", boundary.headers().firstValue("Content-Range").orElse(null))
+        assertEquals(plain.copyOfRange(6143, 6145).toList(), boundary.body().toList())
+
+        val head = mediaRequest("HEAD", "/v1/media/$mediaToken")
+        assertEquals(200, head.statusCode())
+        assertEquals(plain.size.toString(), head.headers().firstValue("Content-Length").orElse(null))
+        assertEquals("audio/flac", head.headers().firstValue("Content-Type").orElse(null))
+        assertEquals("no-store", head.headers().firstValue("Cache-Control").orElse(null))
+        assertEquals(0, head.body().size)
+
+        // 4) Zero key/IV leakage across JSON responses, PlayAttempts, ExtensionLog, RunnerLog, and toString().
+        val latestAttempt = ok("GET", "/v1/attempts/latest?track=track70000000000000002")
+        val auditCorpus = buildList {
+            allResponses.forEach { add(it.toString()) }
+            add(latestAttempt.toString())
+            runner.attempts.last().forEach { add(it.toJson().toString()); add(it.summary()) }
+            runner.logLines(enc).forEach { add(it) }
+            File(data, "$enc/log.txt").takeIf { it.isFile }?.let { add(it.readText()) }
+            RunnerLog.bufferedLines().forEach { add(it) }
+            add(FileTransform(secretKey, secretIv).toString())
+        }
+        assertTrue("secretKey leaked", auditCorpus.none { secretKey in it })
+        assertTrue("secretIv leaked", auditCorpus.none { secretIv in it })
+    }
+
+    @Test fun mediaEndpointEnforcesAuthStrictTokenValidationExpiryAndPoolIsolation() {
+        val now = AtomicLong(System.currentTimeMillis())
+        mediaClock.set(now::get)
+        reopen()
+
+        val enc = install("transform")
+        order(enc, "spotify")
+        val plain = ByteArray(4096) { it.toByte() }
+        val encrypted = encryptBlowfish(plain, "00112233445566778899aabbccddeeff", "0001020304050607")
+        configureEncryptedMediaUpstream(encrypted)
+
+        val res = audio("track71000000000000001", ""","accept":{"codecs":["flac"],"manifest":false,"transform":true}""")
+        val mediaToken = res["stream"]!!.jsonObject.str("mediaToken")
+
+        // Auth checks on GET and HEAD.
+        assertEquals(401, mediaRequest("GET", "/v1/media/$mediaToken", key = null).statusCode())
+        assertEquals(401, mediaRequest("GET", "/v1/media/$mediaToken", key = "wrong-token").statusCode())
+        assertEquals(401, mediaRequest("HEAD", "/v1/media/$mediaToken", key = "wrong-token").statusCode())
+
+        // Method check.
+        assertEquals(405, mediaRequest("POST", "/v1/media/$mediaToken").statusCode())
+
+        // Strict token regex validation and unknown tokens -> 404.
+        for (bad in listOf("/v1/media/", "/v1/media/bad!token", "/v1/media/a/b", "/v1/media/${"a".repeat(65)}", "/v1/media/doesNotExist123")) {
+            assertEquals("path $bad", 404, mediaRequest("GET", bad).statusCode())
+            assertEquals("HEAD $bad", 404, mediaRequest("HEAD", bad).statusCode())
+        }
+
+        // Pool isolation: a blocked media stream must not block /v1/health on the API pool.
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        mediaTransport.set(ExtensionMediaHttp.Transport { req, _ ->
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            OkResponse.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", encrypted.size.toString())
+                .body(encrypted.toResponseBody())
+                .build()
+        })
+        val streamStatus = AtomicInteger(0)
+        val worker = Thread { streamStatus.set(mediaRequest("GET", "/v1/media/$mediaToken").statusCode()) }.apply { start() }
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+        val health = ok("GET", "/v1/health")
+        assertEquals(1, health["protocol"]!!.jsonPrimitive.int)
+        release.countDown()
+        worker.join(5_000)
+        assertEquals(200, streamStatus.get())
+
+        // Expiration: advance clock past expiresAt -> 404.
+        now.addAndGet(MediaRelay.DEFAULT_TTL_MS + 10_000L)
+        assertEquals(404, mediaRequest("GET", "/v1/media/$mediaToken").statusCode())
+        assertEquals(404, mediaRequest("HEAD", "/v1/media/$mediaToken").statusCode())
+    }
+
+    @Test fun acceptTransformPreservesCodecFilterAndRejectsUnsupportedAlgorithmOrManifestCombo() {
+        val encAac = installInline(
+            "test.pc.enc.aac",
+            "Encrypted AAC",
+            """
+            myspoti.provide('audio-source', function (track) {
+              return {
+                url: 'https://media.example.com/' + track.id + '.bin',
+                codec: 'aac',
+                transform: { algorithm: 'blowfish-cbc-pattern', keyHex: '00112233445566778899aabbccddeeff', ivHex: '0001020304050607' }
+              };
+            });
+            """.trimIndent(),
+            hosts = emptyList(),
+        )
+        val badAlgo = installInline(
+            "test.pc.enc.badalgo",
+            "Bad Algorithm",
+            """
+            myspoti.provide('audio-source', function (track) {
+              return {
+                url: 'https://media.example.com/' + track.id + '.bin',
+                codec: 'flac',
+                transform: { algorithm: 'aes-256-ctr', keyHex: '00112233445566778899aabbccddeeff', ivHex: '0001020304050607' }
+              };
+            });
+            """.trimIndent(),
+            hosts = emptyList(),
+        )
+        val dashTransform = installInline(
+            "test.pc.enc.dash",
+            "Encrypted DASH",
+            """
+            myspoti.provide('audio-source', function (track) {
+              return {
+                manifest: 'PD94bWwgdmVyc2lvbj0iMS4wIj8+PE1QRD48L01QRD4=',
+                codec: 'flac',
+                transform: { algorithm: 'blowfish-cbc-pattern', keyHex: '00112233445566778899aabbccddeeff', ivHex: '0001020304050607' }
+              };
+            });
+            """.trimIndent(),
+            hosts = emptyList(),
+        )
+        order(badAlgo, dashTransform, encAac, "spotify")
+
+        // Without "aac" in codecs: badAlgo and dashTransform fail parsing, encAac refused by codec filter.
+        val noAac = audio("track72000000000000001", ""","accept":{"codecs":["flac","opus","mp3","vorbis"],"manifest":true,"transform":true}""")
+        assertFalse(noAac["found"]!!.jsonPrimitive.boolean)
+        val asks = asked(noAac).associateBy { it.str("extension") }
+        assertNotEquals("found", asks.getValue(badAlgo).str("outcome"))
+        assertNotEquals("found", asks.getValue(dashTransform).str("outcome"))
+        assertEquals("skipped", asks.getValue(encAac).str("outcome"))
+        assertTrue(asks.getValue(encAac).str("detail").contains("aac is not one of"))
+
+        // With "aac" in codecs and transform=true: encAac succeeds.
+        val withAac = audio("track72000000000000002", ""","accept":{"codecs":["flac","aac"],"manifest":true,"transform":true}""")
+        assertTrue(withAac["found"]!!.jsonPrimitive.boolean)
+        assertEquals(encAac, withAac.str("extension"))
+        assertTrue(withAac["stream"]!!.jsonObject["transformed"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test fun acceptManifestCodecsRefusesDashAacPreservesProgressiveAacAndKeepsLegacyCompat() {
+        val aacMpd = java.util.Base64.getEncoder().encodeToString(
+            """<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"><Period><AdaptationSet mimeType="audio/mp4"><Representation id="1" codecs="mp4a.40.2" bandwidth="256000"><SegmentTemplate timescale="1000" initialization="https://media.example.com/dash/0.mp4" media="https://media.example.com/dash/${'$'}Number${'$'}.mp4" startNumber="1"><SegmentTimeline><S d="4000" r="1"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"""
+                .toByteArray(Charsets.UTF_8),
+        )
+        val dashAac = installInline(
+            "test.pc.dash.aac",
+            "DASH AAC",
+            """
+            myspoti.provide('audio-source', function () {
+              return { manifest: '$aacMpd', codec: 'aac', durationMs: 8000 };
+            });
+            """.trimIndent(),
+            hosts = emptyList(),
+        )
+        val dashFlac = install("dash")
+        val aac = install("aac")
+        val flac = install("flac")
+
+        // 1) Multi-source order [dashAac, flac, spotify]: manifestCodecs=["FLAC"] refuses DASH AAC and falls back to FLAC.
+        order(dashAac, flac, "spotify")
+        val acceptFlacDash = """{"codecs":["flac","aac"],"manifest":true,"manifestCodecs":["FLAC"]}"""
+        val fromAudio = audio("track73000000000000001", ""","accept":$acceptFlacDash""")
+        assertTrue(fromAudio["found"]!!.jsonPrimitive.boolean)
+        assertEquals(flac, fromAudio.str("extension"))
+        val asks = asked(fromAudio).associateBy { it.str("extension") }
+        assertEquals("skipped", asks.getValue(dashAac).str("outcome"))
+        assertTrue(asks.getValue(dashAac).str("detail").contains("aac is not one of"))
+
+        val scanStart = ok("POST", "/v1/audio/scan", """{"track":${track("track73000000000000002")},"accept":$acceptFlacDash}""")
+        val scanDone = awaitScan(scanStart.str("scanId"))
+        assertEquals("done", scanDone.str("status"))
+        assertTrue(scanDone["found"]!!.jsonPrimitive.boolean)
+        assertEquals(flac, scanDone["audio"]!!.jsonObject.str("extension"))
+
+        // 2) Same manifestCodecs=["flac"] + codecs=["flac","aac"] still allows progressive AAC.
+        order(aac, flac, "spotify")
+        val progAac = audio("track73000000000000003", ""","accept":$acceptFlacDash""")
+        assertTrue(progAac["found"]!!.jsonPrimitive.boolean)
+        assertEquals(aac, progAac.str("extension"))
+        assertFalse("manifest" in progAac["stream"]!!.jsonObject)
+
+        // 3) Omitted or null manifestCodecs keeps 100% legacy fallback to codecs.
+        order(dashAac, flac, "spotify")
+        val omitted = audio("track73000000000000004", ""","accept":{"codecs":["flac","aac"],"manifest":true}""")
+        assertTrue(omitted["found"]!!.jsonPrimitive.boolean)
+        assertEquals(dashAac, omitted.str("extension"))
+
+        val explicitNull = audio("track73000000000000005", ""","accept":{"codecs":["flac","aac"],"manifest":true,"manifestCodecs":null}""")
+        assertTrue(explicitNull["found"]!!.jsonPrimitive.boolean)
+        assertEquals(dashAac, explicitNull.str("extension"))
+
+        // 4) Empty manifestCodecs=[] refuses DASH FLAC too and falls back to progressive FLAC.
+        order(dashFlac, flac, "spotify")
+        val emptyDash = audio("track73000000000000006", ""","accept":{"codecs":["flac","aac"],"manifest":true,"manifestCodecs":[]}""")
+        assertTrue(emptyDash["found"]!!.jsonPrimitive.boolean)
+        assertEquals(flac, emptyDash.str("extension"))
+        assertEquals("skipped", asked(emptyDash).first().str("outcome"))
+    }
+
+    @Test fun completedScanReusesMediaTokenAcrossRepeatedPollsAndReregistersAfterExpiry() {
+        val now = AtomicLong(System.currentTimeMillis())
+        mediaClock.set(now::get)
+        reopen()
+
+        val secretKey = "00112233445566778899aabbccddeeff"
+        val secretIv = "0001020304050607"
+        val plain = ByteArray(2048 * 8 + 117) { ((it * 19 + 3) and 0xff).toByte() }.also {
+            "fLaC".toByteArray(Charsets.US_ASCII).copyInto(it, 0)
+        }
+        configureEncryptedMediaUpstream(encryptBlowfish(plain, secretKey, secretIv))
+
+        val enc = install("transform")
+        order(enc, "spotify")
+
+        val acceptJson = """{"codecs":["flac"],"manifest":false,"transform":true}"""
+        val scanInit = ok("POST", "/v1/audio/scan", """{"track":${track("track74000000000000001")},"accept":$acceptJson}""")
+        val scanId = scanInit.str("scanId")
+        val firstDone = awaitScan(scanId)
+        assertEquals("done", firstDone.str("status"))
+        assertTrue(firstDone["found"]!!.jsonPrimitive.boolean)
+        val firstToken = firstDone["audio"]!!.jsonObject["stream"]!!.jsonObject.str("mediaToken")
+        assertEquals(1, mediaRelay.entryCount())
+
+        // Repeated GET /v1/audio/scan/{scanId} and POST /cancel on completed scan reuse the exact same token.
+        repeat(4) {
+            val poll = ok("GET", "/v1/audio/scan/$scanId")
+            assertEquals(firstToken, poll["audio"]!!.jsonObject["stream"]!!.jsonObject.str("mediaToken"))
+        }
+        val cancelAfterDone = ok("POST", "/v1/audio/scan/$scanId/cancel")
+        assertEquals(firstToken, cancelAfterDone["audio"]!!.jsonObject["stream"]!!.jsonObject.str("mediaToken"))
+        assertEquals(1, mediaRelay.entryCount())
+
+        val streamed1 = mediaRequest("GET", "/v1/media/$firstToken")
+        assertEquals(200, streamed1.statusCode())
+        assertEquals(sha256Hex(plain), sha256Hex(streamed1.body()))
+
+        // Advance clock past expiry -> old token returns 404, next scan poll re-registers a fresh active token.
+        now.addAndGet(MediaRelay.DEFAULT_TTL_MS + 10_000L)
+        assertEquals(404, mediaRequest("GET", "/v1/media/$firstToken").statusCode())
+
+        val afterExpiry = ok("GET", "/v1/audio/scan/$scanId")
+        val renewedToken = afterExpiry["audio"]!!.jsonObject["stream"]!!.jsonObject.str("mediaToken")
+        assertNotEquals(firstToken, renewedToken)
+        assertEquals(renewedToken, ok("GET", "/v1/audio/scan/$scanId")["audio"]!!.jsonObject["stream"]!!.jsonObject.str("mediaToken"))
+
+        val streamed2 = mediaRequest("GET", "/v1/media/$renewedToken")
+        assertEquals(200, streamed2.statusCode())
+        assertEquals(sha256Hex(plain), sha256Hex(streamed2.body()))
     }
 }

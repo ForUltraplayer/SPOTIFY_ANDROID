@@ -2,6 +2,7 @@
 // @brief The runner's loopback JSON API for the PC helper: the store, install, settings, source order, audio asks and play attempts.
 package app.myspoti.extensions.pc
 
+import app.myspoti.extensions.AudioStream
 import app.myspoti.extensions.Catalog
 import app.myspoti.extensions.Change
 import app.myspoti.extensions.Discovery
@@ -43,6 +44,11 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The runner's API (docs/EXTENSIONS.md of the PC product, "실행기 API"): JSON over HTTP on
@@ -50,19 +56,26 @@ import java.util.concurrent.Executors
  * The texts it gives are keys (`error`, `reason`, `result`, outcome keys) and the extensions' own
  * English details: the PC's screens word them.
  */
-class Api(private val runner: Runner, private val token: String, private val appVersion: String) : AutoCloseable {
+class Api(
+    private val runner: Runner,
+    private val token: String,
+    private val appVersion: String,
+    private val mediaRelay: MediaRelay = MediaRelay(),
+) : AutoCloseable {
     companion object {
         const val PROTOCOL = 1
         const val MAX_BODY = 1024 * 1024
         /** A preview not confirmed by then is forgotten. */
         private const val PENDING_MS = 30 * 60_000L
         private const val MAX_PENDING = 16
+        private const val MAX_SCAN_TOKENS = 32
         private val TRACK_ID = Regex("^[A-Za-z0-9]{1,64}$")
         /** A GitHub repository, `owner/name`: the store's download counts exist there only. */
         private val GITHUB_SLUG = Regex("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
         private val EXTENSION_PATH = Regex("^/v1/extensions/([A-Za-z0-9._-]{1,200})/(enabled|settings|remove|update)$")
         private val SCAN_PATH = Regex("^/v1/audio/scan/([A-Za-z0-9_-]{1,64})$")
         private val SCAN_CANCEL_PATH = Regex("^/v1/audio/scan/([A-Za-z0-9_-]{1,64})/cancel$")
+        private val MEDIA_PATH = Regex("^/v1/media/([A-Za-z0-9_-]{1,64})$")
     }
 
     private class Failure(val status: Int, val key: String, val detail: String? = null, val extra: Map<String, JsonElement> = emptyMap()) : Exception(key)
@@ -71,15 +84,34 @@ class Api(private val runner: Runner, private val token: String, private val app
     private class Pending(val update: Boolean, val zip: ByteArray, val pkg: ExtensionPackage, val source: String, val origin: Origin?, val at: Long = System.currentTimeMillis())
 
     private val pending = ConcurrentHashMap<String, Pending>()
+    private val scanTokenLock = Any()
+    private val scanTokens = object : LinkedHashMap<String, String>(MAX_SCAN_TOKENS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > MAX_SCAN_TOKENS
+    }
     private val random = SecureRandom()
     private var server: HttpServer? = null
     private val pool = Executors.newFixedThreadPool(16) { r -> Thread(r, "api").apply { isDaemon = true } }
+    private val mediaThreadId = AtomicInteger()
+    private val mediaPool = ThreadPoolExecutor(
+        0,
+        32,
+        60L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+    ) { r -> Thread(r, "api-media-${mediaThreadId.incrementAndGet()}").apply { isDaemon = true } }
 
     /** Listens on 127.0.0.1:[port] (0: any free port); the port taken. */
     fun start(port: Int): Int {
         val s = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0)
         s.executor = pool
         s.createContext("/") { ex -> handle(ex) }
+        s.createContext("/v1/media/") { ex ->
+            try {
+                mediaPool.execute { handleMedia(ex) }
+            } catch (_: RejectedExecutionException) {
+                sendMediaError(ex, 503, "busy", ex.requestMethod.equals("HEAD", ignoreCase = true))
+            }
+        }
         s.start()
         server = s
         return s.address.port
@@ -87,6 +119,9 @@ class Api(private val runner: Runner, private val token: String, private val app
 
     override fun close() {
         server?.stop(0)
+        synchronized(scanTokenLock) { scanTokens.clear() }
+        mediaRelay.close()
+        mediaPool.shutdownNow()
         pool.shutdownNow()
     }
 
@@ -108,6 +143,51 @@ class Api(private val runner: Runner, private val token: String, private val app
         val bytes = body.toString().toByteArray(Charsets.UTF_8)
         ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
         ex.responseHeaders.set("Cache-Control", "no-store")
+        ex.sendResponseHeaders(status, bytes.size.toLong())
+        ex.responseBody.use { it.write(bytes) }
+    }
+
+    private fun handleMedia(ex: HttpExchange) {
+        val method = ex.requestMethod.uppercase()
+        val headOnly = method == "HEAD"
+        try {
+            runCatching { ex.requestBody.close() }
+            if (!ex.remoteAddress.address.isLoopbackAddress) {
+                sendMediaError(ex, 403, "loopback-only", headOnly)
+                return
+            }
+            val given = ex.requestHeaders.getFirst("X-Hangul-Token").orEmpty()
+            if (!MessageDigest.isEqual(given.toByteArray(), token.toByteArray())) {
+                sendMediaError(ex, 401, "unauthorized", headOnly)
+                return
+            }
+            if (method != "GET" && method != "HEAD") {
+                sendMediaError(ex, 405, "method", false)
+                return
+            }
+            val match = MEDIA_PATH.matchEntire(ex.requestURI.rawPath)
+            if (match == null) {
+                sendMediaError(ex, 404, "not-found", headOnly)
+                return
+            }
+            mediaRelay.serve(ex, match.groupValues[1], headOnly)
+        } catch (e: Exception) {
+            RunnerLog.line("media: request failed: ${e.javaClass.simpleName}")
+            if (ex.responseCode == -1) sendMediaError(ex, 500, "internal", headOnly)
+        } finally {
+            runCatching { ex.close() }
+        }
+    }
+
+    private fun sendMediaError(ex: HttpExchange, status: Int, key: String, headOnly: Boolean) {
+        ex.responseHeaders.set("Cache-Control", "no-store")
+        if (headOnly) {
+            ex.sendResponseHeaders(status, -1L)
+            ex.responseBody.close()
+            return
+        }
+        val bytes = """{"error":"$key"}""".toByteArray(Charsets.UTF_8)
+        ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
         ex.sendResponseHeaders(status, bytes.size.toLong())
         ex.responseBody.use { it.write(bytes) }
     }
@@ -452,7 +532,15 @@ class Api(private val runner: Runner, private val token: String, private val app
         return audio(runner.audioFrom(source, t, accept(body)))
     }
 
-    private fun audio(r: Runner.AudioResult, attemptOverride: PlayAttempt? = null): JsonObject = buildJsonObject {
+    private fun mediaTokenForScan(scanId: String, stream: AudioStream, expiresAt: Long?): String = synchronized(scanTokenLock) {
+        val cached = scanTokens[scanId]
+        if (cached != null && mediaRelay.isActive(cached)) return@synchronized cached
+        val registered = mediaRelay.register(stream, expiresAt)
+        scanTokens[scanId] = registered
+        registered
+    }
+
+    private fun audio(r: Runner.AudioResult, attemptOverride: PlayAttempt? = null, mediaToken: String? = null): JsonObject = buildJsonObject {
         val s = r.stream
         put("found", s != null)
         put("attempt", (attemptOverride ?: runner.attempts.find(r.attempt))?.toJson() ?: JsonNull)
@@ -460,8 +548,13 @@ class Api(private val runner: Runner, private val token: String, private val app
         put("extension", s.providerId)
         put("name", s.providerId?.let { runner.registry.find(it)?.name })
         put("stream", buildJsonObject {
-            put("url", s.url)
-            put("headers", JsonObject(s.headers.mapValues { JsonPrimitive(it.value) }))
+            if (s.transform != null) {
+                put("mediaToken", mediaToken ?: mediaRelay.register(s, r.expiresAt))
+                put("transformed", true)
+            } else {
+                put("url", s.url)
+                put("headers", JsonObject(s.headers.mapValues { JsonPrimitive(it.value) }))
+            }
             put("mimeType", s.mimeType)
             put("codec", s.codec ?: Accept.formatOf(s))
             put("bitDepth", s.bitDepth)
@@ -492,8 +585,11 @@ class Api(private val runner: Runner, private val token: String, private val app
             }
         }))
         val audioResult = if (s.status == ScanStatus.DONE && s.found) s.audioResult?.takeIf { it.stream != null } else null
+        val scanMediaToken = audioResult?.stream?.takeIf { it.transform != null }?.let { stream ->
+            mediaTokenForScan(s.scanId, stream, audioResult.expiresAt)
+        }
         put("found", audioResult != null)
-        put("audio", if (audioResult != null) audio(audioResult, attemptOverride = s.attempt) else JsonNull)
+        put("audio", if (audioResult != null) audio(audioResult, attemptOverride = s.attempt, mediaToken = scanMediaToken) else JsonNull)
         put("attempt", if (s.status == ScanStatus.DONE) s.attempt?.toJson() ?: JsonNull else JsonNull)
         put("reason", s.reason?.let(::JsonPrimitive) ?: JsonNull)
         put("error", s.error?.let(::JsonPrimitive) ?: JsonNull)
@@ -613,10 +709,15 @@ class Api(private val runner: Runner, private val token: String, private val app
         )
     }
 
-    /** `accept: { codecs, manifest }`; absent: what the PC plays today ([Accept.DEFAULT]). */
+    /** `accept: { codecs, manifest, transform, manifestCodecs }`; absent: what the PC plays today ([Accept.DEFAULT]). */
     private fun accept(body: JsonObject?): Accept {
         val a = body?.get("accept") as? JsonObject ?: return Accept.DEFAULT
-        val codecs = (a["codecs"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() }?.toSet() ?: Accept.DEFAULT.codecs
-        return Accept(codecs, (a["manifest"] as? JsonPrimitive)?.booleanOrNull ?: false)
+        fun codecSet(key: String): Set<String>? =
+            (a[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()?.ifEmpty { null } }?.toSet()
+        val codecs = codecSet("codecs") ?: Accept.DEFAULT.codecs
+        val manifest = (a["manifest"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false
+        val transform = (a["transform"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false
+        val manifestCodecs = codecSet("manifestCodecs")
+        return Accept(codecs, manifest, transform, manifestCodecs)
     }
 }

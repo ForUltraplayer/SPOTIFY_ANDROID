@@ -80,7 +80,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * What the PC cannot play is never chosen: an answer whose audio needs decrypting (`transform`), a
  * codec or a DASH manifest the request's [Accept] does not take, is passed over for the next source
- * and said in the attempt. Nothing here decrypts audio.
+ * and said in the attempt. Encrypted streams are only taken when `accept.transform` is true and are
+ * decrypted inside the runner's loopback media relay.
  *
  * [fetcher]: where packages and the blocked list are downloaded from; [send]: the extensions' own
  * `myspoti.http` requests (already checked by the sandbox); [autoUpdate]: the blocked list and the
@@ -1592,22 +1593,56 @@ class Runner(
 }
 
 /**
- * What the PC can play, from a request's `accept`: `{ codecs: ["flac", "opus", "mp3", "vorbis"], manifest: false }`
- * (a DASH manifest only with `manifest: true`). Audio that needs decrypting (`transform`) is never taken.
+ * What the PC can play, from a request's `accept`: `{ codecs: ["flac", "opus", "mp3", "vorbis"], manifest: false, transform: false, manifestCodecs?: [...] }`
+ * (a DASH manifest only with `manifest: true` and codec in `manifestCodecs ?: codecs`; an encrypted `transform` stream only with `transform: true`).
  */
-class Accept(val codecs: Set<String>, val manifest: Boolean) {
+class Accept(
+    val codecs: Set<String>,
+    val manifest: Boolean,
+    val transform: Boolean = false,
+    val manifestCodecs: Set<String>? = null,
+) {
     /** Why [a] cannot be played here, for the attempt's detail; null: it can (or its format is not said). */
-    fun refusal(a: AudioStream): String? = when {
-        a.transform != null -> "not playable here: its audio is encrypted (transform), which the PC does not decrypt"
-        a.manifest != null && !manifest -> "not playable here: a DASH manifest, which the PC does not play"
-        else -> formatOf(a)?.takeIf { it !in codecs }?.let { "not playable here: $it is not one of ${codecs.sorted().joinToString()}" }
+    fun refusal(a: AudioStream): String? {
+        if (a.transform != null && !transform) return "not playable here: its audio is encrypted (transform), which the PC does not decrypt"
+        if (a.manifest != null && a.transform != null) return "not playable here: encrypted DASH (transform + manifest) is not supported"
+        if (a.manifest != null && !manifest) return "not playable here: a DASH manifest, which the PC does not play"
+        val format = formatOf(a)
+        if (a.manifest != null) {
+            val allowedManifestCodecs = manifestCodecs ?: codecs
+            if (allowedManifestCodecs.isEmpty()) {
+                return if (format != null) {
+                    "not playable here: DASH $format is not one of (none)"
+                } else {
+                    "not playable here: no DASH codecs are accepted"
+                }
+            }
+            if (format != null && format !in allowedManifestCodecs) {
+                return "not playable here: DASH $format is not one of ${allowedManifestCodecs.sorted().joinToString()}"
+            }
+            return null
+        }
+        return format?.takeIf { it !in codecs }?.let { "not playable here: $it is not one of ${codecs.sorted().joinToString()}" }
     }
 
     companion object {
-        val DEFAULT = Accept(setOf("flac", "opus", "mp3", "vorbis"), manifest = false)
+        val DEFAULT = Accept(setOf("flac", "opus", "mp3", "vorbis"), manifest = false, transform = false)
 
-        /** The format [a] is in, from the codec it announced, else its MIME type, else its address; null when nothing says. */
-        fun formatOf(a: AudioStream): String? = a.codec?.let(::codec) ?: a.mimeType?.let(::mime) ?: if (a.url.isNotEmpty()) extension(a.url) else null
+        /** The format [a] is in, from the codec it announced, else its MIME type, else its manifest, else its address; null when nothing says. */
+        fun formatOf(a: AudioStream): String? =
+            a.codec?.let(::codec)
+                ?: a.mimeType?.let(::mime)
+                ?: a.manifest?.let(::manifestCodec)
+                ?: if (a.url.isNotEmpty()) extension(a.url) else null
+
+        private fun manifestCodec(manifest: String): String? {
+            val mpd = runCatching { String(Base64.getMimeDecoder().decode(manifest), Charsets.UTF_8) }.getOrNull() ?: return null
+            val found = Regex("""\bcodecs\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .findAll(mpd)
+                .map { codec(it.groupValues[1].substringBefore(',')) }
+                .toSet()
+            return found.singleOrNull()
+        }
 
         private fun codec(c: String): String = c.trim().lowercase().let { v ->
             when {
