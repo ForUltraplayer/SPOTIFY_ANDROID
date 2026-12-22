@@ -4,13 +4,11 @@ package com.music.spotui.di
 
 import com.music.spotui.data.local.LocalFileMatch
 import com.music.spotui.data.local.LocalFileMatch.isDeviceFile
-import com.music.spotui.data.local.LocalMusic
 import com.music.spotui.data.local.LocalTrack
 import com.music.spotui.data.local.MixedNavigator
 import com.music.spotui.data.local.MixedOrder
 import com.music.spotui.data.local.MixedRow
 import com.music.spotui.data.offline.OfflineStore
-import kotlinx.coroutines.launch
 
 /**
  * A Spotify playlist played with the items this phone keeps under it, in the mixed order (as the
@@ -39,16 +37,10 @@ object MixedPlayback {
     /** [shown]'s row at [picked] plays (the list as shown, in [uri] named [name]); [shuffle]: in random order from it. */
     fun play(uri: String, name: String, shown: List<MixedRow>, picked: Int, shuffle: Boolean) {
         if (shown.isEmpty()) return
-        if (shown.none { it is MixedRow.Spotify && it.song.isDeviceFile }) return start(uri, name, shown, picked, shuffle, emptyMap())
-        app.myspoti.host.android.MyspotiRuntime.scope.launch {
-            start(uri, name, shown, picked, shuffle, LocalMusic.tracks(Graph.app).associateBy { LocalFileMatch.key(it) })
-        }
-    }
-
-    private fun start(uri: String, name: String, shown: List<MixedRow>, picked: Int, shuffle: Boolean, deviceFiles: Map<String, LocalTrack>) {
         val offline = !OfflineStore.isOnline(Graph.app)
         val files = shown.filterIsInstance<MixedRow.Spotify>().mapNotNull { r ->
-            val file = deviceFiles[r.song.url] ?: if (offline) OfflineStore.tracks[r.song.spotifyTrackId]?.let(OfflineStore::toLocalTrack) else null
+            // Made from the row, with nothing to wait for: a lookup finishing late would take over from a song picked meanwhile.
+            val file = if (r.song.isDeviceFile) LocalFileMatch.track(r.song) else if (offline) OfflineStore.tracks[r.song.spotifyTrackId]?.let(OfflineStore::toLocalTrack) else null
             file?.let { r.key to it }
         }.toMap()
         val playable = MixedOrder.playable(shown, offline) { it.key in files }
