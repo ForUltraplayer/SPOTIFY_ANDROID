@@ -139,6 +139,7 @@ class WebPlayerHost(private val context: Context) : BridgeHost {
             _online.value = hasInternet(connectivity.getNetworkCapabilities(connectivity.activeNetwork))
             connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
                 private var current: android.net.Network? = null
+                private var blocked = false
 
                 override fun onAvailable(network: android.net.Network) {
                     val was = current
@@ -160,6 +161,19 @@ class WebPlayerHost(private val context: Context) : BridgeHost {
                     if (network != current) return
                     current = null
                     setOnline(false)
+                }
+
+                /*
+                 * The app's own access taken away and given back (battery saver, background limits):
+                 * the network itself is not lost, so the WebView tells its page nothing. Spotify's
+                 * player gives up after a few failed connections and then waits for "online".
+                 */
+                override fun onBlockedStatusChanged(network: android.net.Network, blocked: Boolean) {
+                    val was = this.blocked
+                    this.blocked = blocked
+                    if (!was || blocked) return
+                    Logbook.log("network access given back: the page is told")
+                    main.post { view.evaluateJavascript("window.dispatchEvent(new Event('online'))", null) }
                 }
             })
         }.onFailure { _online.value = true; Logbook.log("network changes not watched: ${it.message}") }

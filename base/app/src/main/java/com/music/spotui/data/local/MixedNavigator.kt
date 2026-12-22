@@ -25,12 +25,12 @@ class MixedNavigator(var rows: List<MixedRow>, private val repeatAll: () -> Bool
     /** A Previous was left to the engine: the song it moves to next is the one before, not the list going on. */
     private var expectBackward = false
 
-    private fun trackAt(index: Int) = (rows.getOrNull(index) as? MixedRow.Spotify)?.song?.spotifyTrackId
+    private fun trackAt(index: Int) = (rows.getOrNull(index) as? MixedRow.Spotify)?.takeUnless { it.onPhone }?.song?.spotifyTrackId
 
     /** The row at [index] plays in its player. */
     fun start(index: Int): Action {
         expectBackward = false
-        return if (rows[index] is MixedRow.Local) {
+        return if (rows[index].onPhone) {
             val start = MixedOrder.runStart(rows, index)
             runStart = start; position = index
             Action.PlayRun(start, index - start)
@@ -49,7 +49,7 @@ class MixedNavigator(var rows: List<MixedRow>, private val repeatAll: () -> Bool
     fun next(): Action? {
         if (runStart != null) return null
         val next = MixedOrder.nextRow(rows, position, repeatAll()) ?: return null
-        return if (rows[next] is MixedRow.Local) start(next) else null
+        return if (rows[next].onPhone) start(next) else null
     }
 
     /**
@@ -61,7 +61,7 @@ class MixedNavigator(var rows: List<MixedRow>, private val repeatAll: () -> Bool
         if (positionMs > RESTART_MS) return null
         val target = MixedOrder.previousRow(position) ?: return null
         val run = runStart
-        if (rows[target] is MixedRow.Spotify && run == null) { expectBackward = true; return null }
+        if (!rows[target].onPhone && run == null) { expectBackward = true; return null }
         if (run != null && target >= run) return null
         return start(target)
     }
@@ -85,7 +85,7 @@ class MixedNavigator(var rows: List<MixedRow>, private val repeatAll: () -> Bool
             return null
         }
         val at = MixedOrder.engineMoved(rows, position, trackId, repeatAll()) ?: run { over = true; return null }
-        if (rows[at] is MixedRow.Local) return start(at)
+        if (rows[at].onPhone) return start(at)
         position = at
         return null
     }

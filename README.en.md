@@ -66,6 +66,8 @@ Paste a YouTube or YouTube Music address. The optional title and artist are used
 - Use the sort menu (⇅) → **순서 직접 편집 (이 기기)** (edit order on this device) and the up/down buttons; **Spotify 순서로** restores Spotify's order.
 - The order is kept on this phone only. The playlist's order on Spotify never changes, even when you only move Spotify songs.
 - YouTube plays audio only, no video. Next, Previous, shuffle and repeat follow the order on screen.
+- A local file in the playlist plays from this phone when the phone has it too. If it doesn't, the file is skipped.
+- With no connection, or with **데이터 절약** (data saver) on over mobile data, only downloaded songs and phone files play, in the order on screen. Spotify songs you haven't downloaded and YouTube links are skipped. The connection is checked when playback starts, so if it changes while playing, tap a song again to apply it.
 - Swipe an item to the left to remove it from the list.
 
 **List files**

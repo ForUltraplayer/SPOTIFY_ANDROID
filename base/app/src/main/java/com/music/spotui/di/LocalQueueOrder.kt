@@ -64,6 +64,16 @@ internal object LocalQueueOrder {
     }
 
     /**
+     * Another list [run] under the song playing: [run] up to its row [at] (the one the song is, or the
+     * one before a queued song), that song, the queued songs, then the rest of [run].
+     */
+    fun <T> around(order: List<T>, cur: Int, run: List<T>, at: Int, isQueued: (T) -> Boolean): List<T> {
+        val next = listOf(order[cur]) + order.drop(cur + 1).filter(isQueued)
+        fun others(songs: List<T>) = songs.filter { t -> next.none { it === t } }
+        return others(run.take(at + 1)) + next + others(run.drop(at + 1))
+    }
+
+    /**
      * The song at [from] dropped before / [after] the one at [target], into [target]'s part (queued
      * or the list's). The new order and whether the song is queued now; null when nothing moves.
      * [cur] is the current song's index: it keeps playing, and the queued songs stay right after it.

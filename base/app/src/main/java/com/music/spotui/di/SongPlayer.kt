@@ -2287,8 +2287,8 @@ object SongPlayer {
         if (resumeThroughExtensions(wasLocal)) { Haptics.click(); return }
         // Smart shuffle was turned off while paused: the list's order comes back as it plays on.
         plainOrderDue?.let { if (restorePlainOrder(it)) return }
-        // Myspoti's shuffle turned on or off while paused: the song goes on in the list's new order.
-        if (AppShuffle.resume()) { Haptics.click(); return }
+        // Myspoti's shuffle (or a mixed list's) turned on or off while paused: the song goes on in the list's new order.
+        if (MixedPlayback.resume() || AppShuffle.resume()) { Haptics.click(); return }
         Haptics.click(); intendPlaying(); playing = true; positionAt = SystemClock.elapsedRealtime()
         // Loading until the page plays: the clock ran from the tap before, over silence when the
         // resume came late or never (reported on a slow network).

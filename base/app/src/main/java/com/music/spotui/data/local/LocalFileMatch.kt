@@ -1,5 +1,7 @@
 package com.music.spotui.data.local
 
+import android.content.ContentUris
+import android.net.Uri
 import com.music.spotui.data.entity.SongsModel
 
 /**
@@ -18,6 +20,13 @@ object LocalFileMatch {
 
     /** The play key of a device file, as the player names it. */
     fun key(track: LocalTrack) = DEVICE_PREFIX + track.uri
+
+    /** The device file of a playlist row ([isDeviceFile]), a new object at every call: the player tells a file listed twice apart by it. */
+    fun track(song: SongsModel): LocalTrack {
+        val uri = Uri.parse(song.url.removePrefix(DEVICE_PREFIX))
+        return LocalTrack(id = ContentUris.parseId(uri), uri = uri, title = song.title, artist = song.singer, album = song.album,
+            durationMs = song.durationMs.toLong(), artUri = Uri.parse(song.coverUri))
+    }
 
     /** Lengths this close are the same song: Spotify keeps whole seconds, the tags are not exact. */
     private const val TOLERANCE_MS = 3_000L
