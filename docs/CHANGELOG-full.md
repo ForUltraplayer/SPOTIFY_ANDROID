@@ -2,6 +2,15 @@
 
 Every change, release by release. The short version is in [CHANGELOG.md](../CHANGELOG.md), which the app and the GitHub releases show.
 
+## 2.4.1-hangul.7
+
+- **Mixed playlists from the phone (`e79f7565`, `e320c097`)**: `MixedPlayback` gives the local player the device files of the playlist (`LocalFileMatch`) and, offline or with Data Saver on over mobile data, the downloaded songs too; rows nothing can play are skipped and a tap on one starts at the next that plays. The place in the list is kept while queued songs play and when the same file is in the list twice, and no file lookup runs at the start of a play, where a late one could take over from a newer pick.
+- **Shuffle of a mixed list (`4de006a4`)**: the rows after the current one are reordered in place (`LocalPlayer.reorder`) instead of playing the run again, so a pause, the song playing and the queue are kept; turning it off after the last song brings back the list's order, and a tap on a row turns the button off. With a Spotify song paused, the new order is used at the next play.
+- **Network access given back (`81cefc02`)**: the web page gets an `online` event when the app's own network block is lifted, which the WebView does not send; Spotify's player waits for it after four failed connections.
+- **Known issue**: after such a block, a Spotify song may stop right after it starts, or not start. The first comes from a pause command of Spotify's server after the device registers again (why it is sent is not known); pressing play once more went on in 4 of 4 tries. The second is a play sent before the device was registered; restarting the app helps. Not tested with real airplane mode.
+- **Dependencies**: `androidx.mediarouter:mediarouter` `1.9.0`; for the tests, `org.junit:junit-bom` `6.1.3` and `org.json:json` `20260814`.
+- **Release artifacts**: `extensions-pc-2.4.1-hangul.7.jar` has no code change against `2.4.1-hangul.6`.
+
 ## 2.4.1-hangul.6
 
 - **PC extension runner manual audio scan parity (`36956876`)**: asynchronous manual audio scan (`AudioScan`, `Runner`, `Api`) with a 1.5 s grace window and `latestAny` lookup, plus shared `PlayAttempts` helpers (`record`, `find`, `remove`, `updateLatestAny`) in `:extensions`.

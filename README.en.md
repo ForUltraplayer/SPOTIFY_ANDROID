@@ -4,17 +4,17 @@
 
 A build of the Android Spotify app [Myspoti](https://github.com/kota-zo/myspoti) that adds Korean (Hangul) pronunciation for Japanese song lyrics. Pronunciation is pulled from Haneum and Namuwiki and matched line by line. Everything runs in the app, no PC or server needed.
 
-Current version: 2.4.1-hangul.6.
+Current version: 2.4.1-hangul.7.
 
 > An unofficial hobby project. Maintenance and updates are not guaranteed, so please read the [Disclaimer](#disclaimer) first.
 
-**[⬇ Download APK (v2.4.1-hangul.6)](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/releases/tag/v2.4.1-hangul.6)**
+**[⬇ Download APK (v2.4.1-hangul.7)](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/releases/tag/v2.4.1-hangul.7)**
 
 PC version: [SPOTIFY_PC](https://github.com/ForUltraplayer/SPOTIFY_PC)
 
 ## Install
 
-1. Download and open `Myspoti-Hangul-2.4.1-hangul.6.apk`. Allow app installs if Android asks.
+1. Download and open `Myspoti-Hangul-2.4.1-hangul.7.apk`. Allow app installs if Android asks.
 2. Sign in with **Log in with Spotify**.
 3. Play a song and open the lyrics view. Hangul pronunciation shows under each Japanese line.
 
@@ -23,7 +23,7 @@ Requires Android 10+. Free Spotify accounts work. Installs as a separate app (`a
 ## Updates
 
 - **hangul.9 and later**: the app checks for new versions and prompts you to update.
-- **hangul.5 and earlier**: download the 2.4.1-hangul.6 APK once and install it over the existing app. No need to uninstall. From then on, the app tells you about updates.
+- **hangul.5 and earlier**: download the 2.4.1-hangul.7 APK once and install it over the existing app. No need to uninstall. From then on, the app tells you about updates.
 
 Apps up to hangul.5 only check pre-releases, so they can't see hangul.9 or later, which are regular releases.
 
@@ -84,6 +84,7 @@ For Myspoti's original features, see the [original README](README_UPSTREAM.md).
 - Google login may not work (see Login above).
 - YouTube links and the mixed order live on this phone only. Other devices and the official Spotify app don't see them.
 - Videos that need sign-in or are age-restricted may not play. YouTube audio quality is not affected by Spotify's quality setting.
+- After the app's network access was blocked and comes back, a Spotify song may stop right after it starts, or not start at all. If it stops, press play once more. If it doesn't start, restart the app. This hasn't been tested with real airplane mode.
 - Moving through mixed playlists with Bluetooth or lock-screen buttons hasn't been tested separately.
 
 ## Development

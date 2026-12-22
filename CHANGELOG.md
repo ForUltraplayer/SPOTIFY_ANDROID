@@ -2,6 +2,16 @@
 
 Each release on GitHub shows its section below. The app shows it too when it offers the update. Every detail: [docs/CHANGELOG-full.md](docs/CHANGELOG-full.md).
 
+## 2.4.1-hangul.7
+
+- Mixed playlists (a Spotify playlist with YouTube links or phone files among its songs) now play a local file of the playlist from this phone when the phone has it, and skip it when it doesn't
+- With no connection, or with Data Saver on over mobile data, a mixed playlist plays its downloaded songs and phone files in the order on screen and skips the rest
+- Shuffle in a mixed playlist: turning it off goes back to the list's order even after the last song, a paused song stays paused, and the song playing and the queue are kept
+- Songs you queue no longer make a mixed playlist lose its place, also when the same phone file is in it twice
+- The player reconnects after the app's network access was blocked and comes back
+- Known issue: after that, a Spotify song may still stop right after it starts, or not start. If it stops, press play once more; if it doesn't start, restart the app. Not tested with real airplane mode
+- The extension runner for PC (`extensions-pc-2.4.1-hangul.7.jar`) only takes the new version number
+
 ## 2.4.1-hangul.6
 
 - PC extension runner manual audio scan parity: asynchronous manual scan endpoints, a 1.5 s grace window, `latestAny` attempt lookup, and atomic `record`/`find`/`remove`/`updateLatestAny` helpers in shared `PlayAttempts`

@@ -4,17 +4,17 @@
 
 안드로이드 Spotify 앱 [Myspoti](https://github.com/kota-zo/myspoti)에 일본어 노래의 한글 발음 표시를 추가한 버전입니다. 한음, 나무위키에 올라와 있는 한글 발음을 가져와 가사와 줄 단위로 맞춥니다. PC나 별도 서버 없이 앱 하나로 동작합니다.
 
-현재 2.4.1-hangul.6 정식 버전입니다.
+현재 2.4.1-hangul.7 정식 버전입니다.
 
 > 개인이 취미로 만든 비공식 프로젝트입니다. 유지보수와 업데이트를 보장하지 않으니 [면책](#면책) 내용을 먼저 읽어 주세요.
 
-**[⬇ APK 다운로드 (v2.4.1-hangul.6)](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/releases/tag/v2.4.1-hangul.6)**
+**[⬇ APK 다운로드 (v2.4.1-hangul.7)](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/releases/tag/v2.4.1-hangul.7)**
 
 PC 버전: [SPOTIFY_PC](https://github.com/ForUltraplayer/SPOTIFY_PC)
 
 ## 설치
 
-1. `Myspoti-Hangul-2.4.1-hangul.6.apk`를 받아서 엽니다. 안드로이드가 물어보면 앱 설치를 허용합니다.
+1. `Myspoti-Hangul-2.4.1-hangul.7.apk`를 받아서 엽니다. 안드로이드가 물어보면 앱 설치를 허용합니다.
 2. **Log in with Spotify**로 로그인합니다.
 3. 곡을 재생하고 가사 화면을 열면 일본어 줄 아래에 한글 발음이 나옵니다.
 
@@ -23,7 +23,7 @@ Android 10 이상, 무료 Spotify 계정도 됩니다. 원본 Myspoti와는 별�
 ## 업데이트
 
 - **hangul.9 이후**: 앱이 새 버전을 확인해서 업데이트를 안내합니다.
-- **hangul.5 이하**: 이번 한 번만 2.4.1-hangul.6 APK를 받아서 기존 앱 위에 그대로 설치합니다. 앱을 지울 필요 없습니다. 다음부터는 앱이 알려 줍니다.
+- **hangul.5 이하**: 이번 한 번만 2.4.1-hangul.7 APK를 받아서 기존 앱 위에 그대로 설치합니다. 앱을 지울 필요 없습니다. 다음부터는 앱이 알려 줍니다.
 
 hangul.5까지의 앱은 시험판 릴리스만 확인하기 때문에 정식으로 나온 hangul.9 이후 버전을 안내하지 못합니다.
 
@@ -84,6 +84,7 @@ Myspoti 원래 기능은 [원본 README](README_UPSTREAM.md)를 참고하세요.
 - Google 로그인이 안 될 수 있습니다 (위 로그인 참고).
 - YouTube 링크와 혼합 순서는 이 휴대폰에만 있습니다. 다른 기기나 Spotify 공식 앱에는 보이지 않습니다.
 - 로그인이 필요한 영상, 연령 제한 영상은 재생되지 않을 수 있습니다. YouTube 음질은 Spotify 음질 설정과 무관합니다.
+- 앱의 네트워크가 막혔다 풀린 뒤 Spotify 곡이 재생 직후 멈추거나 시작되지 않을 수 있습니다. 멈추면 재생을 한 번 더 누르고, 시작되지 않으면 앱을 다시 시작하세요. 실제 비행기 모드에서는 확인하지 않았습니다.
 - 블루투스, 잠금 화면 버튼으로 혼합 목록을 오가는 동작은 따로 확인하지 않았습니다.
 
 ## 개발
