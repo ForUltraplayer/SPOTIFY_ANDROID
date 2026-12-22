@@ -1565,6 +1565,15 @@ object LocalPlayer {
         }
     }
 
+    /**
+     * A mixed list's run in its new order [run] (MixedPlayback), around the song playing: it goes on, or
+     * stays paused, where it is, and the queued songs stay next. [at]: the run's row it is on.
+     */
+    fun reorder(run: List<LocalTrack>, at: Int) {
+        val p = exo ?: return
+        arrange(LocalQueueOrder.around(tracks.toList(), p.currentMediaItemIndex, run, at, isQueued), others = true)
+    }
+
     val shuffled get() = unshuffled != null
 
     /** The songs after the current one, in play order, with their index in the list. */
@@ -1666,8 +1675,11 @@ object LocalPlayer {
         publish()
     }
 
-    /** Puts the player's items in [target]'s order with moves only, so the current song keeps playing. */
-    private fun arrange(target: List<LocalTrack>) {
+    /**
+     * Puts the player's items in [target]'s order, the current song untouched. [others]: [target] may
+     * hold other songs than the player does now.
+     */
+    private fun arrange(target: List<LocalTrack>, others: Boolean = false) {
         val p = exo ?: return
         // The player reports each single move: the queue shown would flicker through half-moved orders.
         arranging = true
@@ -1676,7 +1688,7 @@ object LocalPlayer {
             val playing = tracks.getOrNull(cur)
             val at = target.indexOfFirst { it === playing }
             val moved = target.indices.count { k -> tracks.getOrNull(k) !== target[k] }
-            if (moved > FEW_MOVES && playing != null && at >= 0 && target.size == tracks.size && p.mediaItemCount == tracks.size) {
+            if ((others || moved > FEW_MOVES && target.size == tracks.size) && playing != null && at >= 0 && p.mediaItemCount == tracks.size) {
                 // A whole list reordered (shuffle on or off): every move rebuilt the player's whole
                 // timeline, thousands of them on the main thread for a long list, until the GC held
                 // it past the ANR (2.3.0, retraced: setShuffle > arrange > moveMediaItem >
