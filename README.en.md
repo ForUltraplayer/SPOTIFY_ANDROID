@@ -1,96 +1,125 @@
-# Myspoti + Hangul Pronunciation (Android)
+<p align="center">
+  <img src="docs/brand/myspoti-logo-512.png" alt="Myspoti-ex" width="96" height="96">
+</p>
 
-[한국어](README.md) | **English**
+<h1 align="center">Myspoti-ex (SPOTIFY_ANDROID)</h1>
 
-A build of the Android Spotify app [Myspoti](https://github.com/kota-zo/myspoti) that adds Korean (Hangul) pronunciation for Japanese song lyrics. Pronunciation is pulled from Haneum and Namuwiki and matched line by line. Everything runs in the app, no PC or server needed.
+<p align="center">
+  <strong>Myspoti Android fork with Haneum/Namuwiki Hangul readings, offline pronunciation fallback, and YouTube mixed playlists</strong>
+</p>
 
-Current version: 2.4.1-hangul.7.
+<p align="center">
+  <a href="https://github.com/ForUltraplayer/SPOTIFY_ANDROID/releases/latest"><img src="https://img.shields.io/github/v/release/ForUltraplayer/SPOTIFY_ANDROID?label=Release&color=22c55e" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/Platform-Android%2010%2B-3DDC84" alt="Android 10+">
+  <img src="https://img.shields.io/badge/Language-Kotlin-7F52FF" alt="Kotlin">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue" alt="GPL-3.0 License"></a>
+</p>
 
-> An unofficial hobby project. Maintenance and updates are not guaranteed, so please read the [Disclaimer](#disclaimer) first.
+<p align="center">
+  <a href="README.md">한국어</a> · English<br>
+  <a href="#highlights">Highlights</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#updates-and-login">Updates &amp; Login</a> ·
+  <a href="#reference">Reference</a> ·
+  <a href="#building-from-source">Build</a> ·
+  <a href="#disclaimer">Disclaimer</a> ·
+  <a href="#origin-and-license">License</a>
+</p>
 
-**[⬇ Download APK (v2.4.1-hangul.7)](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/releases/tag/v2.4.1-hangul.7)**
+---
 
-PC version: [SPOTIFY_PC](https://github.com/ForUltraplayer/SPOTIFY_PC)
+A fork of the Android Spotify client [Myspoti](https://github.com/kota-zo/myspoti) (GPL-3.0) that displays Korean (Hangul) pronunciation beneath Japanese song lyrics. Everything runs standalone in the app with no PC or external server required. Current stable version: **`2.4.1-hangul.7`**.
 
-## Install
+See [SPOTIFY_PC](https://github.com/ForUltraplayer/SPOTIFY_PC) for the Windows desktop companion and [README_UPSTREAM.md](README_UPSTREAM.md) for Myspoti's original features.
 
-1. Download and open `Myspoti-Hangul-2.4.1-hangul.7.apk`. Allow app installs if Android asks.
+<p align="center">
+  <img src="docs/screenshots/banner.jpg" alt="Myspoti base UI (home, player, artist, album)" width="100%">
+</p>
+<p align="center">
+  <sub>Upstream Myspoti base UI preview. In this fork, Hangul pronunciation appears directly under each Japanese line in the lyrics view.</sub>
+</p>
+
+> [!WARNING]
+> **Unofficial hobby project**: Maintenance and updates are not guaranteed. It retains Myspoti's ad-blocking and download-source extensions, which conflict with Spotify's Terms of Use—please read the [Disclaimer](#disclaimer) before using it.
+
+## Highlights
+
+- **Haneum & Namuwiki line-by-line matching**: Aligns online Hangul pronunciation with lyrics only when 85%+ of Japanese lines match. Caches matched sources for instant repeat playback, falls back to stripping `feat.` / lead artist / cover suffixes, and retries failed lookups up to 3 times (2 s apart).
+- **On-device offline pronunciation fallback**: Converts missing lines with an on-device dictionary (off by default), following Haneum/Namuwiki conventions (long vowels dropped, `っ` as final `ㅅ`, `ん` as final `ㄴ`).
+- **Per-song lyric sync & title copy**: Adjust timing in **가사 싱크 조절** (0.25 s and 1 s steps, ±60 s) from the lyrics menu, and long-press the song title in the lyrics view to copy it.
+- **YouTube mixed playlists**: Mix YouTube and YouTube Music links into Spotify playlists or phone lists, edit the order locally on-device, and export/import lists as JSON files.
+- **Standalone install & free accounts**: Installs as a separate package (`app.myspoti.hangul`, launcher name **Myspoti-ex**) on Android 10+. Works with free Spotify accounts and follows the phone's language (12 languages).
+
+## Installation
+
+1. Download and open `Myspoti-Hangul-2.4.1-hangul.7.apk` from [GitHub Releases](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/releases/tag/v2.4.1-hangul.7). Allow app installs if Android prompts you. (Optional: verify integrity against `SHA256SUMS.txt` in the same release.)
 2. Sign in with **Log in with Spotify**.
-3. Play a song and open the lyrics view. Hangul pronunciation shows under each Japanese line.
+3. Play a song and open the lyrics view to see Hangul pronunciation beneath each Japanese line.
 
-Requires Android 10+. Free Spotify accounts work. Installs as a separate app (`app.myspoti.hangul`) from the original Myspoti, shown as **Myspoti-ex** on the home screen. The app follows the phone's language (12 languages).
+## Updates and Login
 
-## Updates
+### Updates
 
-- **hangul.9 and later**: the app checks for new versions and prompts you to update.
-- **hangul.5 and earlier**: download the 2.4.1-hangul.7 APK once and install it over the existing app. No need to uninstall. From then on, the app tells you about updates.
+- **`hangul.9` and later**: The app checks for new stable releases and prompts you to update.
+- **`hangul.5` and earlier**: Download and install the `2.4.1-hangul.7` APK once over the existing app (no need to uninstall). Future updates will then be announced in-app.
 
-Apps up to hangul.5 only check pre-releases, so they can't see hangul.9 or later, which are regular releases.
+Builds up to `hangul.5` only check pre-releases, so they cannot detect `hangul.9` or later published as regular releases.
 
-## Login
+### Login
 
 > [!TIP]
-> If social login doesn't work, sign in with **email + Spotify password**.
+> If social login fails, sign in with **email + Spotify password**.
 
 - Google login has failed in testing. Apple and Facebook are untested.
-- Use your Spotify account password, not your Google or Apple password. You can set one [here](https://www.spotify.com/password-reset/).
-- If you used Apple's Hide My Email, sign in with the relay address Apple created.
-- Facebook only works for accounts that are already linked.
+- Use your **Spotify account password**, not your Google or Apple password. You can set one on the [Spotify password reset page](https://www.spotify.com/password-reset/).
+- If you used Apple's Hide My Email, sign in with the relay email address Apple generated.
+- Facebook login works only for accounts that are already linked.
 
-## Features
+## Reference
 
-- Matches Haneum/Namuwiki pronunciation to lyrics line by line (used only when 85%+ of Japanese lines match)
-- Remembers matched sources for faster display next time
-- Falls back to searching without feat., by lead artist, or with cleaned-up cover titles
-- Retries failed lookups (up to 3 times, 2 s apart)
-- Automatic pronunciation for missing lines using an on-device dictionary (off by default), following Haneum/Namuwiki conventions (long vowels dropped, っ as final ㅅ, ん as final ㄴ)
-- Copy song title (long-press the title in the lyrics view)
-- Per-song lyric sync adjustment (**가사 싱크 조절** in the lyrics menu, 0.25 s and 1 s steps, up to 60 s either way)
-- YouTube links in Spotify playlists, played together with the Spotify songs (see below)
-- Export and import phone lists as files
-
-## YouTube links and mixed playlists
+<details>
+<summary><strong>YouTube links &amp; mixed playlists</strong></summary>
 
 **Adding a link**
 
-- The Spotify playlist page's + → **YouTube 링크 추가** (Add YouTube link)
-- The playlist's ⋮ menu → **YouTube 링크 추가**
-- The library's + → **YouTube 링크 추가** (then pick a phone list or a Spotify playlist)
-- A phone list's ⋮ → **YouTube 링크 추가**
+- Spotify playlist page `+` → **YouTube 링크 추가** (Add YouTube link)
+- Playlist `⋮` menu → **YouTube 링크 추가**
+- Library `+` → **YouTube 링크 추가** (pick a phone list or a Spotify playlist)
+- Phone list `⋮` menu → **YouTube 링크 추가**
 
-Paste a YouTube or YouTube Music address. The optional title and artist are used to look up lyrics; left empty, the video's title and channel are used. For cover videos, entering the original title and artist finds lyrics more reliably. Private or removed videos are reported when you add them.
+Paste a YouTube or YouTube Music address. The optional lyric-search title and artist are used to look up lyrics; when left blank, the video title and channel are used. For cover videos, entering the original title and artist finds lyrics more reliably. Private or removed videos are reported when added.
 
 **Order and playback**
 
-- YouTube links and phone files show among the Spotify songs as one list. They start after the Spotify songs.
-- Use the sort menu (⇅) → **순서 직접 편집 (이 기기)** (edit order on this device) and the up/down buttons; **Spotify 순서로** restores Spotify's order.
-- The order is kept on this phone only. The playlist's order on Spotify never changes, even when you only move Spotify songs.
-- YouTube plays audio only, no video. Next, Previous, shuffle and repeat follow the order on screen.
-- A local file in the playlist plays from this phone when the phone has it too. If it doesn't, the file is skipped.
-- With no connection, or with **데이터 절약** (data saver) on over mobile data, only downloaded songs and phone files play, in the order on screen. Spotify songs you haven't downloaded and YouTube links are skipped. The connection is checked when playback starts, so if it changes while playing, tap a song again to apply it.
-- Swipe an item to the left to remove it from the list.
+- YouTube links and phone files appear alongside Spotify tracks as one unified list, starting after the Spotify tracks.
+- Use the sort menu (`⇅`) → **순서 직접 편집 (이 기기)** (edit order on this device) with up/down buttons, and **Spotify 순서로** to restore Spotify's order.
+- Custom order stays on this phone only. Playlist order on Spotify's servers never changes, even when reordering only Spotify tracks.
+- YouTube plays audio only (no video). Next, Previous, shuffle, and repeat follow the on-screen order.
+- A local file in a playlist plays from this phone when present, and is skipped otherwise.
+- When offline or with **데이터 절약** (data saver) enabled on mobile data, only downloaded tracks and phone files play in on-screen order; non-downloaded Spotify tracks and YouTube links are skipped. Connectivity is checked when playback starts, so tap a track again after network changes.
+- Swipe an item left to remove it from the list.
 
 **List files**
 
-- A phone list's ⋮ → **파일로 내보내기** saves it as a JSON file; the library's + → **목록 파일 가져오기** creates a new list from one. Existing lists are never overwritten.
-- On another phone only the YouTube links play; phone files point to the original phone's storage.
+- Phone list `⋮` → **파일로 내보내기** saves a JSON file; Library `+` → **목록 파일 가져오기** creates a new list without overwriting existing ones.
+- On another phone, only YouTube links play; phone file paths point to the original device's storage.
 
-For Myspoti's original features, see the [original README](README_UPSTREAM.md).
-
-## Known issues
-
-- Songs without Hangul pronunciation online won't show any.
-- Automatic pronunciation may not match how kanji are actually sung.
-- Google login may not work (see Login above).
-- YouTube links and the mixed order live on this phone only. Other devices and the official Spotify app don't see them.
-- Videos that need sign-in or are age-restricted may not play. YouTube audio quality is not affected by Spotify's quality setting.
-- After the app's network access was blocked and comes back, a Spotify song may stop right after it starts, or not start at all. If it stops, press play once more. If it doesn't start, restart the app. This hasn't been tested with real airplane mode.
-- Moving through mixed playlists with Bluetooth or lock-screen buttons hasn't been tested separately.
-
-## Development
+</details>
 
 <details>
-<summary>Build</summary>
+<summary><strong>Known issues</strong></summary>
+
+- Songs without online Hangul pronunciation will not display any.
+- Automatic pronunciation may differ from how kanji are actually sung.
+- Google login may fail (see [Login](#login) above).
+- YouTube links and custom mixed order stay on this phone only; they do not appear on other devices or in the official Spotify app.
+- Sign-in-required or age-restricted videos may not play. YouTube audio quality is independent of Spotify's quality setting.
+- After network access is blocked and restored, a Spotify track may pause right after starting or fail to start. Press play once more if paused, or restart the app if it will not start. Real airplane mode has not been tested.
+- Navigating mixed playlists via Bluetooth or lock-screen controls has not been tested separately.
+
+</details>
+
+## Building from Source
 
 Requires JDK 17 and Android SDK 37.
 
@@ -98,28 +127,26 @@ Requires JDK 17 and Android SDK 37.
 .\build-hangul.ps1 -JavaHome 'path to JDK' -AndroidSdk 'path to Android SDK'
 ```
 
-Release builds need signing config (`MYSPOTI_KEYSTORE`, `MYSPOTI_KEYSTORE_PASSWORD`, `MYSPOTI_KEY_ALIAS`, `MYSPOTI_KEY_PASSWORD` env vars or a signing properties file). The version is set in `release.json`.
+Release builds require signing config (`MYSPOTI_KEYSTORE`, `MYSPOTI_KEYSTORE_PASSWORD`, `MYSPOTI_KEY_ALIAS`, `MYSPOTI_KEY_PASSWORD` environment variables or a signing properties file). The version is defined in `release.json`.
 
 | Path | Role |
-| --- | --- |
-| `base/` | Myspoti source + Hangul pronunciation changes |
+|---|---|
+| `base/` | Myspoti source + Hangul pronunciation modifications |
 | `base/app/.../data/api/HangulReadingEngine.java` | Source lookup and matching |
-| `base/app/.../data/api/HangulReadings.kt` | App integration, caching |
+| `base/app/.../data/api/HangulReadings.kt` | App integration and caching |
 | `build-hangul.ps1` | Release APK build |
 
-See [upstream maintenance](docs/MAINTENANCE.md) (Korean) for release detection, isolated merge candidates and verified promotion. Package/signing contract changes and unresolved conflicts block promotion.
-
-</details>
+See [upstream maintenance](docs/MAINTENANCE.md) (Korean) for release detection, isolated merge candidates, and verified promotion. Package/signing contract changes and unresolved conflicts block promotion.
 
 ## Disclaimer
 
-- This is an unofficial hobby project, provided as is without any warranty. Maintenance, updates and replies to issues happen when time allows and may stop without notice. Spotify changes can break features at any time.
-- This project is not affiliated with, endorsed by or sponsored by Spotify AB. Spotify is a trademark of Spotify AB.
-- The ad blocking and download-source extensions of the original Myspoti are kept as is. Blocking ads goes against the [Spotify Terms of Use](https://www.spotify.com/us/legal/end-user-agreement/), and Spotify may restrict accounts that do it. Use it at your own risk.
+- This is an unofficial hobby project, provided as is without any warranty. Maintenance, updates, and issue replies happen when time allows and may stop without notice. Spotify changes can break features at any time.
+- This project is not affiliated with, endorsed by, or sponsored by Spotify AB. Spotify is a trademark of Spotify AB.
+- The ad-blocking and download-source extensions of the original Myspoti are retained as is. Blocking ads violates the [Spotify Terms of Use](https://www.spotify.com/us/legal/end-user-agreement/), and Spotify may restrict accounts that do so. Use it at your own risk.
 - Lyrics and Hangul readings belong to their respective rights holders. This project does not distribute lyrics; they are only looked up and cached on your own device.
 - YouTube playback is subject to the YouTube Terms of Service.
-- Parts will be taken down on request from a rights holder. Please reach out through [Issues](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/issues).
+- Parts will be taken down upon request from a rights holder. Please reach out via [Issues](https://github.com/ForUltraplayer/SPOTIFY_ANDROID/issues).
 
-## License
+## Origin and License
 
-GPL-3.0, same as the original Myspoti. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components.
+Licensed under [GPL-3.0](LICENSE), matching upstream [Myspoti](https://github.com/kota-zo/myspoti). Third-party notices—including Kuromoji 0.9.0 (IPADIC), jsoup, Beat This!, ONNX Runtime, Spotui, and BitChord—are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [README_UPSTREAM.md](README_UPSTREAM.md).
