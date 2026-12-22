@@ -8,23 +8,35 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MixedNavigatorTest {
-    private fun song(n: Int) = SongsModel(id = n, title = "Song $n", album = "", singer = "", coverUri = "", url = "spotify:track:t$n",
-        spotifyTrackId = "t$n", rowUid = "r$n")
-    private fun link(name: String) = LocalItem(name, "myspoti-yt://video/$name", name, "", "YouTube", 1000, "")
+    /** [kind]: "" streamed only, "+" downloaded, "#" a local file of the playlist found on this phone, "?" one not found. */
+    private fun song(n: Int, kind: String = "") = SongsModel(id = n, title = "Song $n", album = "", singer = "", coverUri = "",
+        url = when (kind) { "#" -> "local:content://media/$n"; "?" -> "spotify:local:::Song+$n:180"; else -> "spotify:track:t$n" },
+        spotifyTrackId = if (kind == "#" || kind == "?") "" else "t$n", rowUid = "r$n")
+    private fun link(name: String) = LocalItem(name, if (name.endsWith("#")) "content://media/$name" else "myspoti-yt://video/$name", name, "", "", 1000, "")
 
-    /** A list from a layout such as "A y B": capitals are Spotify songs, small letters phone rows. */
+    /**
+     * A list from a layout such as "A y B": capitals are Spotify songs (see [song] for what follows
+     * the letter), small letters phone rows: a YouTube link, or a phone file with "#".
+     */
     private fun rows(layout: String): List<MixedRow> {
         val parts = layout.split(" ")
-        val songs = parts.filter { it[0].isUpperCase() }.map { song(it[0].code) }
+        val songs = parts.filter { it[0].isUpperCase() }.map { song(it[0].code, it.drop(1)) }
         val items = parts.filter { it[0].isLowerCase() }.map { link(it) }
         val order = parts.map { if (it[0].isUpperCase()) "sp:r${it[0].code}" else "lo:$it" }
         return MixedOrder.merge(songs, items, order)
     }
 
+    /** The rows of [layout] that play now, as MixedPlayback asks for them: downloads count offline only. */
+    private fun playable(layout: String, offline: Boolean): List<MixedRow> {
+        val downloaded = layout.split(" ").filter { it.endsWith("+") }.map { "t${it[0].code}" }
+        return MixedOrder.playable(rows(layout), offline) { it.song.url.startsWith("local:") || offline && it.song.spotifyTrackId in downloaded }
+    }
+    private fun keys(layout: String) = layout.split(" ").map { if (it[0].isUpperCase()) "sp:r${it[0].code}" else "lo:$it" }
+
     /** The two players as the app drives them: Spotify follows the order it was given, the local player its run. */
     private class Players(rows: List<MixedRow>, start: Int, repeatAll: Boolean = false) {
         val nav = MixedNavigator(rows) { repeatAll }
-        private var run: List<MixedRow.Local>? = null
+        private var run: List<MixedRow>? = null
         private var runIndex = 0
         /** The row of the Spotify song the engine is on (playing, or paused while the local player plays). */
         private var engineAt = -1
@@ -107,8 +119,9 @@ class MixedNavigatorTest {
     }
 
     /** Random Next, Previous and song ends from every row; after each, the row playing is the one the list says. */
-    private fun walk(layout: String, repeatAll: Boolean = false) {
-        val list = rows(layout)
+    private fun walk(layout: String, repeatAll: Boolean = false) = walk(layout, rows(layout), repeatAll)
+
+    private fun walk(layout: String, list: List<MixedRow>, repeatAll: Boolean = false) {
         for (seed in 0 until 30) {
             val random = kotlin.random.Random(seed)
             var expected = random.nextInt(list.size)
@@ -134,6 +147,50 @@ class MixedNavigatorTest {
     @Test fun linksAtTheStart() = walk("y z A B")
     @Test fun linksAtTheEnd() = walk("A B y z")
     @Test fun linksAtBothEndsOfARepeatedList() = walk("y A B z", repeatAll = true)
+
+    /** Every row starts in the local player, in one run: Spotify is asked for none of them. */
+    private fun assertNoneAsksSpotify(list: List<MixedRow>) = list.indices.forEach { i ->
+        assertEquals("${list[i].key} plays from the phone", MixedNavigator.Action.PlayRun(0, i), MixedNavigator(list).start(i))
+    }
+
+    @Test fun aDeviceFileOfThePlaylistPlaysFromThePhone() {
+        val list = playable("A F# B", offline = false)
+        assertEquals(MixedNavigator.Action.PlayRun(1, 0), MixedNavigator(list).start(1))
+    }
+
+    @Test fun spotifyIsNotGivenADeviceFile() =
+        assertEquals(listOf("t65", "t66"), MixedOrder.spotifyOrder(playable("A F# B", offline = false)).map { it.song.spotifyTrackId })
+
+    @Test fun deviceFilesAmongSongsAndLinks() = walk("A F# B y C G#", playable("A F# B y C G#", offline = false))
+    @Test fun deviceFilesOfARepeatedList() = walk("F# A y G# B", playable("F# A y G# B", offline = false), repeatAll = true)
+
+    @Test fun offlineTheDownloadsAndFilesPlayInTheListsOrder() {
+        val layout = "A+ y# B+ F# C+"
+        val list = playable(layout, offline = true)
+        assertEquals(keys(layout), list.map { it.key })
+        assertNoneAsksSpotify(list)
+        walk(layout, list)
+        walk(layout, list, repeatAll = true)
+    }
+
+    @Test fun offlineWhatNeedsTheNetworkIsLeftOut() {
+        val list = playable("A y B+ C z# D+ E? F#", offline = true)
+        assertEquals(keys("B+ z# D+ F#"), list.map { it.key })
+        assertNoneAsksSpotify(list)
+    }
+
+    @Test fun onlineOnlyAFileNotOnThisPhoneIsLeftOut() {
+        val list = playable("A y B+ E? C", offline = false)
+        assertEquals(keys("A y B+ C"), list.map { it.key })
+        assertEquals(listOf("t65", "t66", "t67"), MixedOrder.spotifyOrder(list).map { it.song.spotifyTrackId })
+    }
+
+    @Test fun aRowThatCannotPlayStartsTheNextOneThatCan() {
+        val list = playable("A B+ C D+ E", offline = true)
+        val shown = rows("A B+ C D+ E")
+        assertEquals(listOf("sp:r66", "sp:r66", "sp:r68", "sp:r68", "sp:r66"),
+            shown.indices.map { list[MixedOrder.playFrom(shown, list, it)].key })
+    }
 
     @Test fun nextOnTheLastRowEndsTheList() {
         val p = Players(rows("A B y"), 2)

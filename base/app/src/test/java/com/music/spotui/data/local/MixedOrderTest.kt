@@ -154,4 +154,13 @@ class MixedOrderTest {
             assertEquals(keys(shuffled), simulate(shuffled, 0))
         }
     }
+
+    @Test fun aSongQueuedInTheRunKeepsTheListsPlace() {
+        // The same song twice (equal, not the same object) and one the user queued, after the first row.
+        val run = listOf("a", "b", "a", "c").map { StringBuilder(it) }
+        val queued = StringBuilder("q")
+        val played = listOf(run[0], queued) + run.drop(1)
+        assertEquals(listOf(0, 0, 1, 2, 3), played.indices.map { MixedOrder.runRow(run, played[it], played.drop(it + 1)) })
+        assertEquals(0, MixedOrder.runRow(run, null, run))
+    }
 }

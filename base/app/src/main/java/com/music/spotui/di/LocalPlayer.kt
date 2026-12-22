@@ -1973,8 +1973,6 @@ object LocalPlayer {
     /** How far ahead of the position the song is loaded, ms (null: nothing playing here); read by "Stats for nerds" only. */
     fun bufferedAheadMs(): Long? = if (CastPlayback.active) null else exo?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) }
     fun current(): LocalTrack? = exo?.currentMediaItemIndex?.let { tracks.getOrNull(it) }
-    /** Where the current song is in the queue given to [play] (no shuffle). */
-    fun currentIndex(): Int = exo?.currentMediaItemIndex ?: 0
 
     /**
      * For the diagnostic: what plays (an extension and how it streams, a download, a file), whether

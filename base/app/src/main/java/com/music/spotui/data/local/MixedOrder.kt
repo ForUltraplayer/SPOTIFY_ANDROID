@@ -3,15 +3,20 @@
 package com.music.spotui.data.local
 
 import com.music.spotui.data.entity.SongsModel
+import com.music.spotui.data.local.LocalFileMatch.isDeviceFile
+import com.music.spotui.data.local.LocalFileMatch.isUnmatchedLocal
 
 /** One row of a Spotify playlist shown with the items this phone keeps under it. */
 sealed class MixedRow {
     /** Stable across reloads: `sp:` and the playlist row, or `lo:` and the phone item's key. */
     abstract val key: String
+    /** The local player plays it from this phone (a phone item, a device file, a download), not Spotify. */
+    abstract val onPhone: Boolean
 
-    data class Spotify(val song: SongsModel, override val key: String) : MixedRow()
+    data class Spotify(val song: SongsModel, override val key: String, override val onPhone: Boolean = false) : MixedRow()
     data class Local(val item: LocalItem) : MixedRow() {
         override val key: String get() = MixedOrder.LOCAL + item.key
+        override val onPhone: Boolean get() = true
     }
 }
 
@@ -66,12 +71,42 @@ object MixedOrder {
         return listOf(rows[picked]) + (rows.subList(0, picked) + rows.subList(picked + 1, rows.size)).shuffled(random)
     }
 
-    /** The phone's rows from [index] up to the next Spotify row: what the local player plays at once. */
-    fun localRun(rows: List<MixedRow>, index: Int): List<MixedRow.Local> =
-        rows.drop(index.coerceAtLeast(0)).takeWhile { it is MixedRow.Local }.filterIsInstance<MixedRow.Local>()
+    /**
+     * The rows of [rows] that can play now, those the phone has a file for ([hasFile]: a device file,
+     * a download) marked for the local player. [offline] (no connection, or the data saver): the songs
+     * without one and the YouTube links are left out, a player would stop on them. A local file of
+     * the playlist that is not on this phone never plays.
+     */
+    fun playable(rows: List<MixedRow>, offline: Boolean, hasFile: (MixedRow.Spotify) -> Boolean): List<MixedRow> = rows.mapNotNull { r ->
+        when (r) {
+            is MixedRow.Local -> r.takeUnless { offline && it.item.uri.startsWith(com.music.spotui.video.YouTubeLinks.SCHEME + ":") }
+            is MixedRow.Spotify -> if (hasFile(r)) r.copy(onPhone = true) else r.takeUnless { offline || it.song.isDeviceFile || it.song.isUnmatchedLocal }
+        }
+    }
 
-    /** The Spotify songs of [rows] in play order, for the engine's order. */
-    fun spotifyOrder(rows: List<MixedRow>): List<MixedRow.Spotify> = rows.filterIsInstance<MixedRow.Spotify>()
+    /** Where in [playable] (not empty) a play of [shown]'s row at [picked] starts: that row, else the next one that can play (from the top past the end). */
+    fun playFrom(shown: List<MixedRow>, playable: List<MixedRow>, picked: Int): Int {
+        val at = playable.withIndex().associate { (i, r) -> r.key to i }
+        return (shown.drop(picked) + shown).firstNotNullOf { at[it.key] }
+    }
+
+    /**
+     * The row of [run] the local player is on: [current], or while a song queued in between plays,
+     * the row before it (the last one not [upcoming]). By identity: a song can be in the run twice.
+     */
+    fun <T> runRow(run: List<T>, current: T?, upcoming: List<T>): Int {
+        val at = run.indexOfFirst { it === current }
+        if (at >= 0) return at
+        val left = java.util.IdentityHashMap<T, Unit>().apply { upcoming.forEach { put(it, Unit) } }
+        return run.indexOfLast { it !in left }.coerceAtLeast(0)
+    }
+
+    /** The phone's rows from [index] up to the next row Spotify plays: what the local player plays at once. */
+    fun localRun(rows: List<MixedRow>, index: Int): List<MixedRow> =
+        rows.drop(index.coerceAtLeast(0)).takeWhile { it.onPhone }
+
+    /** The songs of [rows] Spotify plays, in play order, for the engine's order. */
+    fun spotifyOrder(rows: List<MixedRow>): List<MixedRow.Spotify> = rows.filterIsInstance<MixedRow.Spotify>().filterNot { it.onPhone }
 
     /** The row after [index]; after the last, the first when the list repeats, else null (the list is over). */
     fun nextRow(rows: List<MixedRow>, index: Int, repeatAll: Boolean): Int? = when {
@@ -83,7 +118,7 @@ object MixedOrder {
     /** The first row of the phone's run holding the row at [index]: the local player is given the whole run. */
     fun runStart(rows: List<MixedRow>, index: Int): Int {
         var i = index
-        while (i > 0 && rows[i - 1] is MixedRow.Local) i--
+        while (i > 0 && rows[i - 1].onPhone) i--
         return i
     }
 
@@ -94,7 +129,7 @@ object MixedOrder {
     /** Where Previous goes from the row at [index], once its start is past: the row before it, or null at the top. */
     fun previousRow(index: Int): Int? = (index - 1).takeIf { it >= 0 }
 
-    private fun trackAt(rows: List<MixedRow>, index: Int) = (rows.getOrNull(index) as? MixedRow.Spotify)?.song?.spotifyTrackId
+    private fun trackAt(rows: List<MixedRow>, index: Int) = (rows.getOrNull(index) as? MixedRow.Spotify)?.takeUnless { it.onPhone }?.song?.spotifyTrackId
 
     /**
      * Spotify moved by itself from the row at [position] to [trackId] (the switch before the song's
@@ -106,11 +141,11 @@ object MixedOrder {
     fun engineMoved(rows: List<MixedRow>, position: Int, trackId: String, repeatAll: Boolean = false): Int? {
         val found = rows.indices.filter { trackAt(rows, it) == trackId }
         val next = nextRow(rows, position, repeatAll)
-        if (next != null && rows[next] is MixedRow.Local) {
+        if (next != null && rows[next].onPhone) {
             // The Spotify song the phone's rows lead to, past the list's end when it repeats.
             var after: Int? = next
             var steps = 0
-            while (after != null && rows[after] is MixedRow.Local && steps++ < rows.size) after = nextRow(rows, after, repeatAll)
+            while (after != null && rows[after].onPhone && steps++ < rows.size) after = nextRow(rows, after, repeatAll)
             if (found.isEmpty() || (after != null && trackAt(rows, after) == trackId)) return next
         }
         return found.firstOrNull { it > position } ?: found.firstOrNull()
