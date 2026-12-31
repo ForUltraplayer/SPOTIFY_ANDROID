@@ -216,11 +216,15 @@ class PlaybackService : MediaBrowserServiceCompat() {
     }
 
     /** Runs a system command on the app's player; a command with nobody to take it is logged, not lost silently. */
-    private inline fun command(name: String, wake: Boolean = true, run: PlaybackControls.() -> Unit) {
+    private inline fun command(
+        name: String,
+        wake: Boolean = true,
+        target: PlaybackControls? = controls,
+        run: PlaybackControls.() -> Unit,
+    ) {
         Logbook.log("media session: $name")
         if (wake) ensureStarted()
-        val c = controls
-        if (c == null) android.util.Log.w("Myspoti", "media session: $name dropped, the player is not attached yet") else c.run()
+        if (target == null) android.util.Log.w("Myspoti", "media session: $name dropped, the player is not attached yet") else target.run()
     }
 
     /** A transport command from the system: on a podcast episode the earbuds skip 15 s (see [HeadsetButtons]). */
@@ -237,26 +241,84 @@ class PlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
+    private fun isPlayingNow(): Boolean =
+        current?.playing ?: (session.controller.playbackState?.state == PlaybackStateCompat.STATE_PLAYING)
+
+    private fun handlePlayPauseToggle() {
+        val playing = isPlayingNow()
+        val c = controls
+        if (c == null) {
+            command(if (playing) "pause (toggle)" else "play (toggle)", wake = !playing, target = null) {}
+            return
+        }
+        val now = clock()
+        when (toggleGuard.onPlayPause(playing, now)) {
+            MediaToggleGuard.Action.PLAY -> command("play (toggle)", target = c) { play() }
+            MediaToggleGuard.Action.PAUSE -> command("pause (toggle)", wake = false, target = c) { pause() }
+            MediaToggleGuard.Action.IGNORE ->
+                Logbook.log("media session: play/pause toggle ignored (${toggleGuard.elapsedSinceLastTransitionMs(now)} ms after recent state change)")
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    val mediaSessionCallback: MediaSessionCompat.Callback get() = callback
+
     private val callback = object : MediaSessionCompat.Callback() {
-        override fun onPlay() = command("play") { play() }
+        override fun onPlay() {
+            val wasPlaying = isPlayingNow()
+            command("play") {
+                toggleGuard.recordPlay(wasPlaying, clock())
+                play()
+            }
+        }
         override fun onPrepare() { Logbook.log("media session: prepare") }
-        override fun onPause() = command("pause", wake = false) { pause() }
+        override fun onPause() {
+            val wasPlaying = isPlayingNow()
+            command("pause", wake = false) {
+                toggleGuard.recordPause(wasPlaying, clock())
+                pause()
+            }
+        }
         override fun onSkipToNext() = headset(HeadsetButtons.Command.NEXT)
         override fun onSkipToPrevious() = headset(HeadsetButtons.Command.PREVIOUS)
         override fun onFastForward() = headset(HeadsetButtons.Command.FAST_FORWARD)
         override fun onRewind() = headset(HeadsetButtons.Command.REWIND)
         override fun onMediaButtonEvent(mediaButtonEvent: Intent): Boolean {
-            // Skip forward / backward keys (some earbuds, cars) have no callback of their own.
             val event = androidx.core.content.IntentCompat.getParcelableExtra(mediaButtonEvent, Intent.EXTRA_KEY_EVENT, android.view.KeyEvent::class.java)
-            val mapped = event?.let { HeadsetButtons.commandOf(it.keyCode) }
-            if (event != null && mapped != null) {
-                if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) headset(mapped)
-                return true
+            if (event != null) {
+                when (event.keyCode) {
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                        if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                            handlePlayPauseToggle()
+                        }
+                        return true
+                    }
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                        if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) onPlay()
+                        return true
+                    }
+                    android.view.KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                        if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) onPause()
+                        return true
+                    }
+                }
+                // Skip forward / backward keys (some earbuds, cars) have no callback of their own.
+                val mapped = HeadsetButtons.commandOf(event.keyCode)
+                if (mapped != null) {
+                    if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) headset(mapped)
+                    return true
+                }
             }
             return super.onMediaButtonEvent(mediaButtonEvent)
         }
         override fun onSeekTo(pos: Long) = command("seek", wake = false) { seekTo(pos) }
-        override fun onStop() = command("stop", wake = false) { pause() }
+        override fun onStop() {
+            val wasPlaying = isPlayingNow()
+            command("stop", wake = false) {
+                toggleGuard.recordPause(wasPlaying, clock())
+                pause()
+            }
+        }
         override fun onPlayFromMediaId(mediaId: String, extras: Bundle?) {
             // The "recent" item of the resumption root (see onGetRoot): play on where the last session stopped.
             if (mediaId == RESUME_ID) command("resume") { play() } else command("play $mediaId") { playFromMediaId(mediaId) }
@@ -726,6 +788,13 @@ class PlaybackService : MediaBrowserServiceCompat() {
             "com.android.car.media", // Android Automotive media center
         )
 
+        /** Shared toggle guard for MediaSession and foreground media key events. */
+        val toggleGuard = MediaToggleGuard()
+
+        /** Monotonic clock in ms; replaceable in unit tests. */
+        @androidx.annotation.VisibleForTesting
+        @Volatile var clock: () -> Long = android.os.SystemClock::elapsedRealtime
+
         /** Set once by the app. */
         @Volatile var controls: PlaybackControls? = null
         @Volatile var library: MediaLibrary? = null
@@ -771,6 +840,7 @@ class PlaybackService : MediaBrowserServiceCompat() {
 
         /** Signed out: the notification and the media session go, nothing of the account stays. */
         fun end() {
+            toggleGuard.reset()
             current = null
             queue = emptyList(); queueTitle = null; activeQueueId = MediaSessionCompat.QueueItem.UNKNOWN_ID.toLong()
             instance?.let { svc ->

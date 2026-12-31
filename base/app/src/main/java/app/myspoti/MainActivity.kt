@@ -287,11 +287,28 @@ class MainActivity : AppCompatActivity() {
         val player = com.music.spotui.di.SongPlayer
         if (com.music.spotui.di.Graph.currentSongState.title.value.isBlank()) return false
         when (keyCode) {
-            android.view.KeyEvent.KEYCODE_SPACE, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+            android.view.KeyEvent.KEYCODE_SPACE -> {
                 if (event.repeatCount == 0) { if (player.isPlaying()) player.pause(by = "keyboard") else player.play(by = "keyboard") }
             }
-            android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> if (event.repeatCount == 0) player.play(by = "keyboard")
-            android.view.KeyEvent.KEYCODE_MEDIA_PAUSE -> if (event.repeatCount == 0) player.pause(by = "keyboard")
+            android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> if (event.repeatCount == 0) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                when (app.myspoti.host.android.PlaybackService.toggleGuard.onPlayPause(player.isPlaying(), now)) {
+                    app.myspoti.host.android.MediaToggleGuard.Action.PLAY -> player.play(by = "keyboard")
+                    app.myspoti.host.android.MediaToggleGuard.Action.PAUSE -> player.pause(by = "keyboard")
+                    app.myspoti.host.android.MediaToggleGuard.Action.IGNORE ->
+                        app.myspoti.host.android.Logbook.log(
+                            "media key: play/pause toggle ignored (${app.myspoti.host.android.PlaybackService.toggleGuard.elapsedSinceLastTransitionMs(now)} ms after recent state change)"
+                        )
+                }
+            }
+            android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> if (event.repeatCount == 0) {
+                app.myspoti.host.android.PlaybackService.toggleGuard.recordPlay(player.isPlaying(), android.os.SystemClock.elapsedRealtime())
+                player.play(by = "keyboard")
+            }
+            android.view.KeyEvent.KEYCODE_MEDIA_PAUSE -> if (event.repeatCount == 0) {
+                app.myspoti.host.android.PlaybackService.toggleGuard.recordPause(player.isPlaying(), android.os.SystemClock.elapsedRealtime())
+                player.pause(by = "keyboard")
+            }
             android.view.KeyEvent.KEYCODE_MEDIA_NEXT -> if (event.repeatCount == 0) player.next(by = "keyboard")
             android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS -> if (event.repeatCount == 0) player.previous(by = "keyboard")
             android.view.KeyEvent.KEYCODE_DPAD_LEFT -> player.skipBy(-10_000L)
